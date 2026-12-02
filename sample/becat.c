@@ -216,7 +216,8 @@ err:
 }
 static int ssl_load_cert(struct ssl_context *ssl)
 {
-	X509_NAME *name;
+	const X509_NAME *name;
+	X509_NAME *name2;
 
 	ssl->cert = X509_new();
 
@@ -230,13 +231,14 @@ static int ssl_load_cert(struct ssl_context *ssl)
 	X509_set_pubkey(ssl->cert, ssl->pkey);
 
 	name = X509_get_subject_name(ssl->cert);
+	name2 = X509_NAME_dup(name);
 	X509_NAME_add_entry_by_txt(
-		name, "C", MBSTRING_ASC, (unsigned char *)"--", -1, -1, 0);
+		name2, "C", MBSTRING_ASC, (unsigned char *)"--", -1, -1, 0);
 	X509_NAME_add_entry_by_txt(
-		name, "O", MBSTRING_ASC, (unsigned char *)"<NULL>", -1, -1, 0);
+		name2, "O", MBSTRING_ASC, (unsigned char *)"<NULL>", -1, -1, 0);
 	X509_NAME_add_entry_by_txt(
-		name, "CN", MBSTRING_ASC, (unsigned char *)"*", -1, -1, 0);
-	X509_set_issuer_name(ssl->cert, name);
+		name2, "CN", MBSTRING_ASC, (unsigned char *)"*", -1, -1, 0);
+	X509_set_issuer_name(ssl->cert, name2);
 
 	X509_sign(ssl->cert, ssl->pkey, EVP_sha1());
 
