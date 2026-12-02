@@ -2899,6 +2899,55 @@ http_bad_header_test(void *ptr)
 	evhttp_clear_headers(&headers);
 }
 
+static void
+http_bad_request_uri_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct evhttp_connection *evcon = NULL;
+	struct evhttp_request *req = NULL;
+
+	evcon = evhttp_connection_base_new(data->base, NULL, "127.0.0.1", 80);
+	tt_assert(evcon);
+
+	/* Keep ownership so that a rejected request is still ours to free. */
+	req = evhttp_request_new(NULL, NULL);
+	tt_assert(req);
+	evhttp_request_own(req);
+
+	tt_int_op(evhttp_make_request(evcon, req, EVHTTP_REQ_GET,
+		"/index.html HTTP/1.1\r\nX-Injected: 1\r\n\r\nGET /smuggled"),
+		  ==, -1);
+	tt_int_op(evhttp_make_request(evcon, req, EVHTTP_REQ_GET, "/\r"), ==, -1);
+	tt_int_op(evhttp_make_request(evcon, req, EVHTTP_REQ_GET, "/\n"), ==, -1);
+	tt_assert(TAILQ_EMPTY(&evcon->requests));
+
+end:
+	if (evcon)
+		evhttp_connection_free(evcon);
+	if (req)
+		evhttp_request_free(req);
+}
+
+static void
+http_bad_reason_phrase_test(void *arg)
+{
+	struct evhttp_request *req = evhttp_request_new(NULL, NULL);
+	tt_assert(req);
+
+	evhttp_response_code_(req, HTTP_OK, "Fine");
+	tt_str_op(evhttp_request_get_response_code_line(req), ==, "Fine");
+	evhttp_response_code_(req, HTTP_OK, "OK\r\nX-Injected: 1");
+	tt_str_op(evhttp_request_get_response_code_line(req), ==, "OK");
+	evhttp_response_code_(req, HTTP_NOTFOUND, "Gone\r");
+	tt_str_op(evhttp_request_get_response_code_line(req), ==, "Not Found");
+	evhttp_response_code_(req, HTTP_NOTFOUND, "Gone\n");
+	tt_str_op(evhttp_request_get_response_code_line(req), ==, "Not Found");
+
+end:
+	if (req)
+		evhttp_request_free(req);
+}
+
 static int validate_header(
 	const struct evkeyvalq* headers,
 	const char *key, const char *value)
@@ -6160,6 +6209,8 @@ struct testcase_t http_testcases[] = {
 	{ "primitives", http_primitives, 0, NULL, NULL },
 	{ "base", http_base_test, TT_FORK, NULL, NULL },
 	{ "bad_headers", http_bad_header_test, 0, NULL, NULL },
+	{ "bad_request_uri", http_bad_request_uri_test, TT_FORK|TT_NEED_BASE, &basic_setup, NULL },
+	{ "bad_reason_phrase", http_bad_reason_phrase_test, 0, NULL, NULL },
 	{ "parse_query", http_parse_query_test, 0, NULL, NULL },
 	{ "parse_query_str", http_parse_query_str_test, 0, NULL, NULL },
 	{ "parse_query_str_flags", http_parse_query_str_flags_test, 0, NULL, NULL },
