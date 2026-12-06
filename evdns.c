@@ -2876,9 +2876,12 @@ client_tcp_read_packet_cb(struct bufferevent *bev, void *ctx)
 		reply_parse(server->base, msg, msg_len);
 		mm_free(msg);
 		msg = NULL;
-		if (server->connection == NULL) {
-			/* Some errors occurred in reply_parse, and TCP connection has been
-			 * close. Stop reading from it. */
+		if (server->connection != conn) {
+			/* reply_parse() can drop this connection: a SERVFAIL
+			 * reply tears it down and retransmits the request over
+			 * a freshly created one, so conn is freed whether or
+			 * not server->connection is NULL by now. Stop reading
+			 * from it. */
 			EVDNS_UNLOCK(server->base);
 			return;
 		}
