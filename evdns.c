@@ -2487,8 +2487,12 @@ evdns_server_request_format_response(struct server_request *req, int err)
 				j += 2;
 				name_start = j;
 				r = dnsname_to_labels(buf, buf_len, j, item->data, strlen(item->data), &table);
-				if (r < 0)
+				if (r < 0) {
+					/* The RDLENGTH slot at len_idx has not been
+					 * written yet, so it must not be counted. */
+					j = len_idx;
 					goto overflow;
+				}
 				j = r;
 				t_ = htons( (short) (j-name_start) );
 				memcpy(buf+len_idx, &t_, 2);
@@ -2509,7 +2513,11 @@ evdns_server_request_format_response(struct server_request *req, int err)
 
 	if (j > req->max_udp_reply_size && !req->client) {
 overflow:
-		j = req->max_udp_reply_size;
+		/* Only shrink the reply here: the overflow label is also
+		 * reached with j below max_udp_reply_size, and everything
+		 * past j in buf is uninitialized stack. */
+		if (j > req->max_udp_reply_size)
+			j = req->max_udp_reply_size;
 		buf[2] |= 0x02; /* set the truncated bit. */
 	}
 
