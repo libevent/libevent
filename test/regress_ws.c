@@ -212,9 +212,13 @@ receive_ws_msg(struct evbuffer *buf, size_t *out_len, bool *is_text_type)
 }
 
 enum WSOptions {
+	WS_CONTINUATION = 0,
 	WS_FIN = 1 << 7,
 	WS_TEXT = 1 << 0,
 	WS_BINARY = 1 << 1,
+	WS_CLOSE = 0x8,
+	WS_PING = 0x9,
+	WS_PONG = 0xA,
 };
 
 static void
@@ -274,8 +278,8 @@ http_ws_readcb_phase2(struct bufferevent *bev, void *arg)
 			if (is_text_type) {
 				if (!strcmp(msg, "Server: hello")) {
 					send_ws_msg(output, "Send ", strlen("Send "), WS_TEXT);
-					send_ws_msg(
-						output, "echo", strlen("echo"), WS_TEXT | WS_FIN);
+					send_ws_msg(output, "echo", strlen("echo"),
+						WS_CONTINUATION | WS_FIN);
 					test_ok++;
 				} else if (!strcmp(msg, "Reply echo")) {
 					send_ws_msg(output, "Bye", strlen("Bye"), WS_TEXT | WS_FIN);
@@ -317,8 +321,9 @@ http_ws_readcb_hdr(struct bufferevent *bev, void *arg)
 			bufferevent_setcb(
 				bev, http_ws_readcb_phase2, http_writecb, http_ws_errorcb, arg);
 			send_ws_msg(output, "Client:", strlen("Client:"), WS_TEXT);
-			send_ws_msg(output, " ", strlen(" "), WS_TEXT);
-			send_ws_msg(output, "hello", strlen("hello"), WS_TEXT | WS_FIN);
+			send_ws_msg(output, " ", strlen(" "), WS_CONTINUATION);
+			send_ws_msg(
+				output, "hello", strlen("hello"), WS_CONTINUATION | WS_FIN);
 			test_ok++;
 			if (evbuffer_get_length(input) > 0) {
 				http_ws_readcb_phase2(bev, arg);
@@ -485,8 +490,8 @@ http_ws_msg_limit_readcb(struct bufferevent *bev, void *arg)
 				free(line);
 				send_ws_repeated_msg(
 					output, 'A', TEST_WS_FRAGMENT_LEN, WS_TEXT);
-				send_ws_repeated_msg(
-					output, 'B', TEST_WS_FRAGMENT_LEN, WS_TEXT | WS_FIN);
+				send_ws_repeated_msg(output, 'B', TEST_WS_FRAGMENT_LEN,
+					WS_CONTINUATION | WS_FIN);
 				state->phase = 1;
 				return;
 			}
@@ -679,5 +684,774 @@ http_ws_early_free_test(void *arg)
 end:
 	if (bev)
 		bufferevent_free(bev);
+}
+
+static void
+send_ws_raw_frame(struct evbuffer *buf, uint8_t first_byte, uint8_t len_field,
+	uint64_t ext_len, const void *payload, size_t payload_len)
+{
+	uint8_t b;
+	uint16_t ext16;
+	uint64_t ext64;
+	uint8_t mask_key[4] = {1, 2, 3, 4};
+	const unsigned char *p = payload;
+	unsigned char m;
+	size_t i;
+
+	b = (uint8_t)(0x80 | (len_field & 0x7F));
+	evbuffer_add(buf, &first_byte, 1);
+	evbuffer_add(buf, &b, 1);
+
+	if (len_field == 126) {
+		ext16 = htons((uint16_t)ext_len);
+		evbuffer_add(buf, &ext16, sizeof(ext16));
+	} else if (len_field == 127) {
+		ext64 = htonll(ext_len);
+		evbuffer_add(buf, &ext64, sizeof(ext64));
+	}
+
+	evbuffer_add(buf, mask_key, sizeof(mask_key));
+	for (i = 0; i < payload_len; i++) {
+		m = p[i] ^ mask_key[i % 4];
+		evbuffer_add(buf, &m, 1);
+	}
+}
+
+struct ws_frag_test_state {
+	struct event_base *base;
+	int client_phase;
+	int msg_count;
+	int got_close;
+	int failed;
+};
+
+static void
+ws_frag_on_msg_cb(struct evws_connection *evws, int type,
+	const unsigned char *data, size_t len, void *arg)
+{
+	struct ws_frag_test_state *st = arg;
+	size_t i;
+
+	switch (st->msg_count) {
+	case 0:
+		/* 3-fragment text message */
+		if (type != WS_TEXT_FRAME || len != 12 ||
+			memcmp(data, "hello world!", 12) != 0)
+			st->failed = 1;
+		break;
+	case 1:
+		/* 3-fragment binary message containing embedded NUL bytes */
+		if (type != WS_BINARY_FRAME || len != 6 ||
+			memcmp(data, "\x00\x01\x02\x00\xfe\xff", 6) != 0)
+			st->failed = 2;
+		break;
+	case 2:
+		/* fragmented text with interleaved ping & max-len (125B) pong */
+		if (type != WS_TEXT_FRAME || len != 10 ||
+			memcmp(data, "interleave", 10) != 0)
+			st->failed = 3;
+		break;
+	case 3:
+		/* empty fragmented text message */
+		if (type != WS_TEXT_FRAME || len != 0)
+			st->failed = 4;
+		break;
+	case 4:
+		/* boundary minimal 16-bit extended length (126 bytes) */
+		if (type != WS_TEXT_FRAME || len != 126) {
+			st->failed = 5;
+		} else {
+			for (i = 0; i < len; i++) {
+				if (data[i] != 'x') {
+					st->failed = 5;
+					break;
+				}
+			}
+		}
+		break;
+	case 5:
+		/* boundary minimal 64-bit extended length (65536 bytes) */
+		if (type != WS_BINARY_FRAME || len != 65536) {
+			st->failed = 6;
+		} else {
+			for (i = 0; i < len; i++) {
+				if (data[i] != 0x5A) {
+					st->failed = 6;
+					break;
+				}
+			}
+		}
+		evws_close(evws, WS_CR_NORMAL);
+		break;
+	default:
+		st->failed = 99;
+		break;
+	}
+	st->msg_count++;
+	if (st->failed)
+		event_base_loopexit(st->base, NULL);
+}
+
+static void
+http_on_ws_frag_cb(struct evhttp_request *req, void *arg)
+{
+	struct ws_frag_test_state *st = arg;
+	struct evws_connection *evws;
+
+	evws = evws_new_session(req, ws_frag_on_msg_cb, st, 0);
+	if (!evws) {
+		st->failed = 100;
+		event_base_loopexit(st->base, NULL);
+	}
+}
+
+static void
+ws_frag_client_readcb(struct bufferevent *bev, void *arg)
+{
+	struct ws_frag_test_state *st = arg;
+	struct evbuffer *input = bufferevent_get_input(bev);
+	struct evbuffer *output = bufferevent_get_output(bev);
+	size_t nread = 0;
+	char *line;
+	uint16_t reason = 0;
+	char buf125[125];
+	char buf126[126];
+
+	if (st->client_phase == 0) {
+		while ((line = evbuffer_readln(input, &nread, EVBUFFER_EOL_CRLF))) {
+			if (strlen(line) == 0) {
+				free(line);
+				st->client_phase = 1;
+
+				/* 0: 3-fragment text */
+				send_ws_msg(output, "hello", 5, WS_TEXT);
+				send_ws_msg(output, " ", 1, WS_CONTINUATION);
+				send_ws_msg(
+					output, "world!", 6, WS_CONTINUATION | WS_FIN);
+
+				/* 1: 3-fragment binary */
+				send_ws_msg(output, "\x00\x01", 2, WS_BINARY);
+				send_ws_msg(output, "\x02\x00", 2, WS_CONTINUATION);
+				send_ws_msg(
+					output, "\xfe\xff", 2, WS_CONTINUATION | WS_FIN);
+
+				/* 2: fragmented text with interleaved ping + 125B pong */
+				memset(buf125, 'p', sizeof(buf125));
+				send_ws_msg(output, "inter", 5, WS_TEXT);
+				send_ws_msg(output, "ping", 4, WS_PING | WS_FIN);
+				send_ws_msg(
+					output, buf125, sizeof(buf125), WS_PONG | WS_FIN);
+				send_ws_msg(
+					output, "leave", 5, WS_CONTINUATION | WS_FIN);
+
+				/* 3: empty fragmented text */
+				send_ws_msg(output, "", 0, WS_TEXT);
+				send_ws_msg(output, "", 0, WS_CONTINUATION | WS_FIN);
+
+				/* 4: minimal 16-bit extended length (126 bytes) */
+				memset(buf126, 'x', sizeof(buf126));
+				send_ws_msg(
+					output, buf126, sizeof(buf126), WS_TEXT | WS_FIN);
+
+				/* 5: minimal 64-bit extended length (65536 bytes) */
+				send_ws_repeated_msg(
+					output, 0x5A, 65536, WS_BINARY | WS_FIN);
+				return;
+			}
+			free(line);
+		}
+		return;
+	}
+
+	if (receive_ws_close_code(input, &reason)) {
+		st->got_close = 1;
+		if (reason != WS_CR_NORMAL)
+			st->failed = 200 + reason;
+		event_base_loopexit(st->base, NULL);
+	}
+}
+
+static void
+ws_frag_client_errorcb(struct bufferevent *bev, short what, void *arg)
+{
+	struct ws_frag_test_state *st = arg;
+
+	(void)bev;
+	if (what & BEV_EVENT_CONNECTED)
+		return;
+	event_base_loopexit(st->base, NULL);
+}
+
+static void
+ws_test_timeout_cb(evutil_socket_t fd, short what, void *arg)
+{
+	struct event_base *base = arg;
+
+	(void)fd;
+	(void)what;
+	event_base_loopexit(base, NULL);
+}
+
+void
+http_ws_fragmentation_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct evhttp *http = NULL;
+	struct bufferevent *bev = NULL;
+	struct event *timeout_ev = NULL;
+	struct evbuffer *out;
+	struct ws_frag_test_state st;
+	evutil_socket_t fd;
+	ev_uint16_t port = 0;
+	struct timeval tv = {5, 0};
+
+	memset(&st, 0, sizeof(st));
+	st.base = data->base;
+
+	http = http_setup(&port, data->base, 0);
+	tt_assert(http);
+	evhttp_set_cb(http, "/ws-frag", http_on_ws_frag_cb, &st);
+
+	fd = http_connect("127.0.0.1", port);
+	tt_assert(fd != EVUTIL_INVALID_SOCKET);
+
+	bev = create_bev(data->base, fd, 0, BEV_OPT_CLOSE_ON_FREE);
+	tt_assert(bev);
+	bufferevent_setcb(
+		bev, ws_frag_client_readcb, http_writecb, ws_frag_client_errorcb, &st);
+
+	out = bufferevent_get_output(bev);
+	evbuffer_add_printf(out,
+		"GET /ws-frag HTTP/1.1\r\n"
+		"Host: somehost\r\n"
+		"Connection: Upgrade\r\n"
+		"Upgrade: websocket\r\n"
+		"Sec-WebSocket-Key: x3JJHMbDL1EzLkh9GBhXDw==\r\n"
+		"\r\n");
+
+	timeout_ev = evtimer_new(data->base, ws_test_timeout_cb, data->base);
+	tt_assert(timeout_ev);
+	evtimer_add(timeout_ev, &tv);
+	event_base_dispatch(data->base);
+
+	tt_int_op(st.failed, ==, 0);
+	tt_int_op(st.msg_count, ==, 6);
+	tt_int_op(st.got_close, ==, 1);
+
+end:
+	if (timeout_ev)
+		event_free(timeout_ev);
+	if (bev)
+		bufferevent_free(bev);
+	if (http)
+		evhttp_free(http);
+}
+
+typedef void (*ws_invalid_frame_builder)(struct evbuffer *out);
+
+struct ws_invalid_test_state {
+	struct event_base *base;
+	ws_invalid_frame_builder build;
+	int client_phase;
+	int server_msgs;
+	int got_close;
+	uint16_t close_reason;
+};
+
+static void
+ws_invalid_on_msg_cb(struct evws_connection *evws, int type,
+	const unsigned char *data, size_t len, void *arg)
+{
+	struct ws_invalid_test_state *st = arg;
+
+	(void)evws;
+	(void)type;
+	(void)data;
+	(void)len;
+	st->server_msgs++;
+}
+
+static void
+http_on_ws_invalid_cb(struct evhttp_request *req, void *arg)
+{
+	struct ws_invalid_test_state *st = arg;
+
+	(void)evws_new_session(req, ws_invalid_on_msg_cb, st, 0);
+}
+
+static void
+ws_invalid_client_readcb(struct bufferevent *bev, void *arg)
+{
+	struct ws_invalid_test_state *st = arg;
+	struct evbuffer *input = bufferevent_get_input(bev);
+	struct evbuffer *output = bufferevent_get_output(bev);
+	size_t nread = 0;
+	char *line;
+	uint16_t reason = 0;
+
+	if (st->client_phase == 0) {
+		while ((line = evbuffer_readln(input, &nread, EVBUFFER_EOL_CRLF))) {
+			if (strlen(line) == 0) {
+				free(line);
+				st->client_phase = 1;
+				st->build(output);
+				/* Also check if server already sent anything */
+				if (receive_ws_close_code(input, &reason)) {
+					st->got_close = 1;
+					st->close_reason = reason;
+					event_base_loopexit(st->base, NULL);
+				}
+				return;
+			}
+			free(line);
+		}
+		return;
+	}
+
+	if (receive_ws_close_code(input, &reason)) {
+		st->got_close = 1;
+		st->close_reason = reason;
+		event_base_loopexit(st->base, NULL);
+	}
+}
+
+static void
+ws_invalid_client_errorcb(struct bufferevent *bev, short what, void *arg)
+{
+	struct ws_invalid_test_state *st = arg;
+
+	(void)bev;
+	if (what & BEV_EVENT_CONNECTED)
+		return;
+	event_base_loopexit(st->base, NULL);
+}
+
+static void build_rsv1(struct evbuffer *out)
+{
+	send_ws_raw_frame(out, WS_FIN | 0x40 | WS_TEXT, 2, 0, "hi", 2);
+	/* trailing valid frame must NOT be delivered */
+	send_ws_msg(out, "after", 5, WS_TEXT | WS_FIN);
+}
+
+static void build_rsv2(struct evbuffer *out)
+{
+	send_ws_raw_frame(out, WS_FIN | 0x20 | WS_TEXT, 2, 0, "hi", 2);
+}
+
+static void build_rsv3(struct evbuffer *out)
+{
+	send_ws_raw_frame(out, WS_FIN | 0x10 | WS_TEXT, 2, 0, "hi", 2);
+}
+
+static void build_rsv_control(struct evbuffer *out)
+{
+	send_ws_raw_frame(out, WS_FIN | 0x40 | WS_PING, 0, 0, "", 0);
+}
+
+static void build_reserved_data_opcode(struct evbuffer *out)
+{
+	send_ws_raw_frame(out, WS_FIN | 0x03, 0, 0, "", 0);
+}
+
+static void build_reserved_ctrl_opcode(struct evbuffer *out)
+{
+	send_ws_raw_frame(out, WS_FIN | 0x0B, 0, 0, "", 0);
+}
+
+static void build_fragmented_ping(struct evbuffer *out)
+{
+	send_ws_raw_frame(out, WS_PING, 0, 0, "", 0);
+}
+
+static void build_fragmented_pong(struct evbuffer *out)
+{
+	send_ws_raw_frame(out, WS_PONG, 0, 0, "", 0);
+}
+
+static void build_fragmented_close(struct evbuffer *out)
+{
+	send_ws_raw_frame(out, WS_CLOSE, 2, 0, "\x03\xe8", 2);
+}
+
+static void build_oversized_ping(struct evbuffer *out)
+{
+	char buf[126];
+	memset(buf, 'A', sizeof(buf));
+	send_ws_raw_frame(out, WS_FIN | WS_PING, 126, 126, buf, sizeof(buf));
+}
+
+static void build_oversized_pong(struct evbuffer *out)
+{
+	char buf[126];
+	memset(buf, 'B', sizeof(buf));
+	send_ws_raw_frame(out, WS_FIN | WS_PONG, 126, 126, buf, sizeof(buf));
+}
+
+static void build_oversized_close(struct evbuffer *out)
+{
+	char buf[126];
+	memset(buf, 'C', sizeof(buf));
+	send_ws_raw_frame(out, WS_FIN | WS_CLOSE, 126, 126, buf, sizeof(buf));
+}
+
+static void build_nonminimal_ping_126_zero(struct evbuffer *out)
+{
+	send_ws_raw_frame(out, WS_FIN | WS_PING, 126, 0, "", 0);
+}
+
+static void build_nonminimal_16_zero(struct evbuffer *out)
+{
+	send_ws_raw_frame(out, WS_FIN | WS_TEXT, 126, 0, "", 0);
+}
+
+static void build_nonminimal_16_125(struct evbuffer *out)
+{
+	char buf[125];
+	memset(buf, 'D', sizeof(buf));
+	send_ws_raw_frame(out, WS_FIN | WS_TEXT, 126, 125, buf, sizeof(buf));
+}
+
+static void build_nonminimal_64_zero(struct evbuffer *out)
+{
+	send_ws_raw_frame(out, WS_FIN | WS_TEXT, 127, 0, "", 0);
+}
+
+static void build_nonminimal_64_126(struct evbuffer *out)
+{
+	char buf[126];
+	memset(buf, 'E', sizeof(buf));
+	send_ws_raw_frame(out, WS_FIN | WS_TEXT, 127, 126, buf, sizeof(buf));
+}
+
+static void build_nonminimal_64_65535(struct evbuffer *out)
+{
+	/* header alone is enough to reject non-minimal 64-bit length */
+	send_ws_raw_frame(out, WS_FIN | WS_TEXT, 127, 65535, "", 0);
+}
+
+static void build_length64_msb_set(struct evbuffer *out)
+{
+	send_ws_raw_frame(
+		out, WS_FIN | WS_TEXT, 127, (uint64_t)1 << 63, "", 0);
+}
+
+static void build_unsolicited_cont_fin0(struct evbuffer *out)
+{
+	send_ws_msg(out, "orphan", 6, WS_CONTINUATION);
+}
+
+static void build_unsolicited_cont_fin1(struct evbuffer *out)
+{
+	send_ws_msg(out, "orphan", 6, WS_CONTINUATION | WS_FIN);
+}
+
+static void build_interleaved_text_fin1(struct evbuffer *out)
+{
+	send_ws_msg(out, "part1", 5, WS_TEXT);
+	send_ws_msg(out, "part2", 5, WS_TEXT | WS_FIN);
+}
+
+static void build_interleaved_text_fin0(struct evbuffer *out)
+{
+	send_ws_msg(out, "part1", 5, WS_TEXT);
+	send_ws_msg(out, "part2", 5, WS_TEXT);
+}
+
+static void build_interleaved_binary_fin1(struct evbuffer *out)
+{
+	send_ws_msg(out, "part1", 5, WS_TEXT);
+	send_ws_msg(out, "part2", 5, WS_BINARY | WS_FIN);
+}
+
+static void build_interleaved_binary_fin0(struct evbuffer *out)
+{
+	send_ws_msg(out, "part1", 5, WS_BINARY);
+	send_ws_msg(out, "part2", 5, WS_BINARY);
+}
+
+static void build_valid_then_invalid_then_valid(struct evbuffer *out)
+{
+	send_ws_msg(out, "ok", 2, WS_TEXT | WS_FIN);
+	send_ws_raw_frame(out, WS_FIN | 0x40 | WS_TEXT, 3, 0, "bad", 3);
+	send_ws_msg(out, "after", 5, WS_TEXT | WS_FIN);
+}
+
+static void build_single_frame_too_big(struct evbuffer *out)
+{
+	/* 10 MiB + 1 byte header; rejected before payload arrives */
+	send_ws_raw_frame(
+		out, WS_FIN | WS_BINARY, 127, (uint64_t)10485760 + 1, "", 0);
+}
+
+void
+http_ws_invalid_frames_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct evhttp *http = NULL;
+	struct bufferevent *bev = NULL;
+	struct event *timeout_ev = NULL;
+	struct ws_invalid_test_state st;
+	ev_uint16_t port = 0;
+	size_t i;
+	struct {
+		const char *name;
+		ws_invalid_frame_builder build;
+		uint16_t expected_reason;
+		int expected_msgs;
+	} cases[] = {
+		{ "rsv1", build_rsv1, WS_CR_PROTO_ERR, 0 },
+		{ "rsv2", build_rsv2, WS_CR_PROTO_ERR, 0 },
+		{ "rsv3", build_rsv3, WS_CR_PROTO_ERR, 0 },
+		{ "rsv_control", build_rsv_control, WS_CR_PROTO_ERR, 0 },
+		{ "reserved_data_opcode", build_reserved_data_opcode,
+			WS_CR_PROTO_ERR, 0 },
+		{ "reserved_ctrl_opcode", build_reserved_ctrl_opcode,
+			WS_CR_PROTO_ERR, 0 },
+		{ "fragmented_ping", build_fragmented_ping, WS_CR_PROTO_ERR, 0 },
+		{ "fragmented_pong", build_fragmented_pong, WS_CR_PROTO_ERR, 0 },
+		{ "fragmented_close", build_fragmented_close, WS_CR_PROTO_ERR, 0 },
+		{ "oversized_ping", build_oversized_ping, WS_CR_PROTO_ERR, 0 },
+		{ "oversized_pong", build_oversized_pong, WS_CR_PROTO_ERR, 0 },
+		{ "oversized_close", build_oversized_close, WS_CR_PROTO_ERR, 0 },
+		{ "nonminimal_ping_126_zero", build_nonminimal_ping_126_zero,
+			WS_CR_PROTO_ERR, 0 },
+		{ "nonminimal_16_zero", build_nonminimal_16_zero,
+			WS_CR_PROTO_ERR, 0 },
+		{ "nonminimal_16_125", build_nonminimal_16_125, WS_CR_PROTO_ERR, 0 },
+		{ "nonminimal_64_zero", build_nonminimal_64_zero,
+			WS_CR_PROTO_ERR, 0 },
+		{ "nonminimal_64_126", build_nonminimal_64_126, WS_CR_PROTO_ERR, 0 },
+		{ "nonminimal_64_65535", build_nonminimal_64_65535,
+			WS_CR_PROTO_ERR, 0 },
+		{ "length64_msb_set", build_length64_msb_set, WS_CR_PROTO_ERR, 0 },
+		{ "unsolicited_cont_fin0", build_unsolicited_cont_fin0,
+			WS_CR_PROTO_ERR, 0 },
+		{ "unsolicited_cont_fin1", build_unsolicited_cont_fin1,
+			WS_CR_PROTO_ERR, 0 },
+		{ "interleaved_text_fin1", build_interleaved_text_fin1,
+			WS_CR_PROTO_ERR, 0 },
+		{ "interleaved_text_fin0", build_interleaved_text_fin0,
+			WS_CR_PROTO_ERR, 0 },
+		{ "interleaved_binary_fin1", build_interleaved_binary_fin1,
+			WS_CR_PROTO_ERR, 0 },
+		{ "interleaved_binary_fin0", build_interleaved_binary_fin0,
+			WS_CR_PROTO_ERR, 0 },
+		{ "valid_then_invalid_then_valid",
+			build_valid_then_invalid_then_valid, WS_CR_PROTO_ERR, 1 },
+		{ "single_frame_too_big", build_single_frame_too_big,
+			WS_CR_DATA_TOO_BIG, 0 },
+	};
+
+	http = http_setup(&port, data->base, 0);
+	tt_assert(http);
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		struct evbuffer *out;
+		evutil_socket_t fd;
+		struct timeval tv = {5, 0};
+
+		memset(&st, 0, sizeof(st));
+		st.base = data->base;
+		st.build = cases[i].build;
+
+		evhttp_del_cb(http, "/ws-invalid");
+		evhttp_set_cb(http, "/ws-invalid", http_on_ws_invalid_cb, &st);
+
+		fd = http_connect("127.0.0.1", port);
+		tt_assert(fd != EVUTIL_INVALID_SOCKET);
+
+		bev = create_bev(data->base, fd, 0, BEV_OPT_CLOSE_ON_FREE);
+		tt_assert(bev);
+		bufferevent_setcb(bev, ws_invalid_client_readcb, http_writecb,
+			ws_invalid_client_errorcb, &st);
+
+		out = bufferevent_get_output(bev);
+		evbuffer_add_printf(out,
+			"GET /ws-invalid HTTP/1.1\r\n"
+			"Host: somehost\r\n"
+			"Connection: Upgrade\r\n"
+			"Upgrade: websocket\r\n"
+			"Sec-WebSocket-Key: x3JJHMbDL1EzLkh9GBhXDw==\r\n"
+			"\r\n");
+
+		timeout_ev = evtimer_new(data->base, ws_test_timeout_cb, data->base);
+		tt_assert(timeout_ev);
+		evtimer_add(timeout_ev, &tv);
+		event_base_dispatch(data->base);
+
+		event_free(timeout_ev);
+		timeout_ev = NULL;
+		bufferevent_free(bev);
+		bev = NULL;
+
+		if (!st.got_close || st.close_reason != cases[i].expected_reason ||
+			st.server_msgs != cases[i].expected_msgs) {
+			TT_FAIL(("case '%s' failed: got_close=%d reason=%u (expected %u) msgs=%d (expected %d)",
+				cases[i].name, st.got_close, (unsigned)st.close_reason,
+				(unsigned)cases[i].expected_reason, st.server_msgs,
+				cases[i].expected_msgs));
+		}
+	}
+
+end:
+	if (timeout_ev)
+		event_free(timeout_ev);
+	if (bev)
+		bufferevent_free(bev);
+	if (http)
+		evhttp_free(http);
+}
+
+struct ws_cb_free_state {
+	struct event_base *base;
+	int client_phase;
+	int mode; /* 0 = single free, 1 = fragmented free, 2 = single close */
+	int msgs;
+	int closed;
+};
+
+static void
+ws_cb_free_on_close(struct evws_connection *evws, void *arg)
+{
+	struct ws_cb_free_state *st = arg;
+
+	(void)evws;
+	st->closed++;
+}
+
+static void
+ws_cb_free_on_msg(struct evws_connection *evws, int type,
+	const unsigned char *data, size_t len, void *arg)
+{
+	struct ws_cb_free_state *st = arg;
+
+	(void)type;
+	(void)data;
+	(void)len;
+	st->msgs++;
+	/* Close or free the connection directly from the message callback while a
+	 * second frame is already queued in the same input evbuffer. */
+	if (st->mode == 2)
+		evws_close(evws, WS_CR_NORMAL);
+	else
+		evws_connection_free(evws);
+}
+
+static void
+http_on_ws_cb_free(struct evhttp_request *req, void *arg)
+{
+	struct ws_cb_free_state *st = arg;
+	struct evws_connection *evws;
+
+	evws = evws_new_session(req, ws_cb_free_on_msg, st, 0);
+	if (evws)
+		evws_connection_set_closecb(evws, ws_cb_free_on_close, st);
+}
+
+static void
+ws_cb_free_client_readcb(struct bufferevent *bev, void *arg)
+{
+	struct ws_cb_free_state *st = arg;
+	struct evbuffer *input = bufferevent_get_input(bev);
+	struct evbuffer *output = bufferevent_get_output(bev);
+	size_t nread = 0;
+	char *line;
+
+	if (st->client_phase == 0) {
+		while ((line = evbuffer_readln(input, &nread, EVBUFFER_EOL_CRLF))) {
+			if (strlen(line) == 0) {
+				free(line);
+				st->client_phase = 1;
+				if (st->mode == 1) {
+					send_ws_msg(output, "part1", 5, WS_TEXT);
+					send_ws_msg(
+						output, "part2", 5, WS_CONTINUATION | WS_FIN);
+					send_ws_msg(output, "two", 3, WS_TEXT | WS_FIN);
+				} else {
+					send_ws_msg(output, "one", 3, WS_TEXT | WS_FIN);
+					send_ws_msg(output, "two", 3, WS_TEXT | WS_FIN);
+				}
+				return;
+			}
+			free(line);
+		}
+	}
+}
+
+static void
+ws_cb_free_client_errorcb(struct bufferevent *bev, short what, void *arg)
+{
+	struct ws_cb_free_state *st = arg;
+
+	(void)bev;
+	if (what & BEV_EVENT_CONNECTED)
+		return;
+	event_base_loopexit(st->base, NULL);
+}
+
+void
+http_ws_cb_free_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct evhttp *http = NULL;
+	struct bufferevent *bev = NULL;
+	struct event *timeout_ev = NULL;
+	struct ws_cb_free_state st;
+	ev_uint16_t port = 0;
+	int mode;
+
+	http = http_setup(&port, data->base, 0);
+	tt_assert(http);
+
+	for (mode = 0; mode < 3; mode++) {
+		struct evbuffer *out;
+		evutil_socket_t fd;
+		struct timeval tv = {5, 0};
+
+		memset(&st, 0, sizeof(st));
+		st.base = data->base;
+		st.mode = mode;
+
+		evhttp_del_cb(http, "/ws-cb-free");
+		evhttp_set_cb(http, "/ws-cb-free", http_on_ws_cb_free, &st);
+
+		fd = http_connect("127.0.0.1", port);
+		tt_assert(fd != EVUTIL_INVALID_SOCKET);
+
+		bev = create_bev(data->base, fd, 0, BEV_OPT_CLOSE_ON_FREE);
+		tt_assert(bev);
+		bufferevent_setcb(bev, ws_cb_free_client_readcb, http_writecb,
+			ws_cb_free_client_errorcb, &st);
+
+		out = bufferevent_get_output(bev);
+		evbuffer_add_printf(out,
+			"GET /ws-cb-free HTTP/1.1\r\n"
+			"Host: somehost\r\n"
+			"Connection: Upgrade\r\n"
+			"Upgrade: websocket\r\n"
+			"Sec-WebSocket-Key: x3JJHMbDL1EzLkh9GBhXDw==\r\n"
+			"\r\n");
+
+		timeout_ev = evtimer_new(data->base, ws_test_timeout_cb, data->base);
+		tt_assert(timeout_ev);
+		evtimer_add(timeout_ev, &tv);
+		event_base_dispatch(data->base);
+
+		event_free(timeout_ev);
+		timeout_ev = NULL;
+		bufferevent_free(bev);
+		bev = NULL;
+
+		tt_int_op(st.msgs, ==, 1);
+		tt_int_op(st.closed, ==, 1);
+	}
+
+end:
+	if (timeout_ev)
+		event_free(timeout_ev);
+	if (bev)
+		bufferevent_free(bev);
+	if (http)
+		evhttp_free(http);
 }
 

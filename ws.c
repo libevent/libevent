@@ -49,6 +49,20 @@ static const size_t WS_MAX_RECV_FRAME_SZ = 10485760;
  */
 static const size_t WS_MAX_RECV_MSG_SZ = 10485760;
 
+enum WebSocketFrameType {
+	ERROR_FRAME = 0xFF,
+	INCOMPLETE_DATA = 0xFE,
+	TOO_BIG_FRAME = 0xFD,
+
+	CONTINUATION_FRAME = 0x0,
+	TEXT_FRAME = 0x1,
+	BINARY_FRAME = 0x2,
+
+	CLOSING_FRAME = 0x8,
+	PING_FRAME = 0x9,
+	PONG_FRAME = 0xA
+};
+
 struct evws_connection {
 	TAILQ_ENTRY(evws_connection) next;
 
@@ -64,22 +78,8 @@ struct evws_connection {
 	struct evhttp *http_server;
 
 	struct evbuffer *incomplete_frames;
+	enum WebSocketFrameType incomplete_frame_type;
 	bool closed;
-};
-
-enum WebSocketFrameType {
-	ERROR_FRAME = 0xFF,
-	INCOMPLETE_DATA = 0xFE,
-
-	CLOSING_FRAME = 0x8,
-
-	INCOMPLETE_FRAME = 0x81,
-
-	TEXT_FRAME = 0x1,
-	BINARY_FRAME = 0x2,
-
-	PING_FRAME = 0x9,
-	PONG_FRAME = 0xA
 };
 
 
@@ -224,7 +224,7 @@ ws_message_limit_exceeded_(struct evws_connection *evws, size_t msg_len)
  */
 static enum WebSocketFrameType
 get_ws_frame(unsigned char *in_buffer, size_t buf_len,
-	unsigned char **payload_ptr, size_t *out_len)
+	unsigned char **payload_ptr, size_t *out_len, unsigned char *fin_out)
 {
 	unsigned char opcode;
 	unsigned char fin;
@@ -237,13 +237,30 @@ get_ws_frame(unsigned char *in_buffer, size_t buf_len,
 		return INCOMPLETE_DATA;
 	}
 
+	/* RFC 6455 section 5.2: RSV1..3 MUST be 0 unless an extension is
+	 * negotiated. */
+	if (in_buffer[0] & 0x70) {
+		return ERROR_FRAME;
+	}
+
 	opcode = in_buffer[0] & 0x0F;
 	fin = (in_buffer[0] >> 7) & 0x01;
 	masked = (in_buffer[1] >> 7) & 0x01;
 
+	/* RFC 6455 section 5.2: opcodes 0x3..0x7 and 0xB..0xF are reserved */
+	if ((opcode >= 3 && opcode <= 7) || opcode >= 0xB) {
+		return ERROR_FRAME;
+	}
+
 	payload_len = 0;
 	pos = 2;
 	length_field = in_buffer[1] & (~0x80);
+
+	/* RFC 6455 section 5.5: control frames MUST NOT be fragmented and MUST
+	 * have a payload length of 125 bytes or less. */
+	if (opcode >= 0x8 && (!fin || length_field > 125)) {
+		return ERROR_FRAME;
+	}
 
 	if (length_field <= 125) {
 		payload_len = length_field;
@@ -253,6 +270,9 @@ get_ws_frame(unsigned char *in_buffer, size_t buf_len,
 			return INCOMPLETE_DATA;
 		memcpy(&tmp16, in_buffer + pos, 2);
 		payload_len = ntohs(tmp16);
+		/* RFC 6455 section 5.2: minimal length encoding MUST be used */
+		if (payload_len < 126)
+			return ERROR_FRAME;
 		pos += 2;
 	} else if (length_field == 127) { /* msglen is 64bit */
 		int i;
@@ -263,18 +283,17 @@ get_ws_frame(unsigned char *in_buffer, size_t buf_len,
 		for (i = 56; i >= 0; i -= 8) {
 			tmp64 |= (uint64_t)in_buffer[pos++] << i;
 		}
+		/* RFC 6455 section 5.2: minimal length encoding MUST be used and
+		 * the most significant bit MUST be 0. */
+		if (tmp64 < 65536 || (tmp64 & ((uint64_t)1 << 63)))
+			return ERROR_FRAME;
 		if (tmp64 > WS_MAX_RECV_FRAME_SZ) {
 			/* Implementation limitation, we support up to 10 MiB
 			 * length, as a DoS prevention measure.
 			 */
 			event_warn("%s: frame length %" PRIu64 " exceeds %" PRIu64 "\n",
 				__func__, tmp64, (uint64_t)WS_MAX_RECV_FRAME_SZ);
-			/* Calling code needs these values; do the best we can here.
-			 * Caller will close the connection anyway.
-			 */
-			*payload_ptr = in_buffer + pos;
-			*out_len = 0;
-			return ERROR_FRAME;
+			return TOO_BIG_FRAME;
 		}
 		payload_len = (size_t)tmp64;
 	}
@@ -301,15 +320,9 @@ get_ws_frame(unsigned char *in_buffer, size_t buf_len,
 
 	*payload_ptr = in_buffer + pos;
 	*out_len = payload_len;
+	*fin_out = fin;
 
-	/* are reserved for further frames */
-	if ((opcode >= 3 && opcode <= 7) || (opcode >= 0xb))
-		return ERROR_FRAME;
-
-	if (opcode <= 0x3 && !fin) {
-		return INCOMPLETE_FRAME;
-	}
-	return opcode;
+	return (enum WebSocketFrameType)opcode;
 }
 
 
@@ -318,79 +331,133 @@ ws_evhttp_read_cb(struct bufferevent *bufev, void *arg)
 {
 	struct evws_connection *evws = arg;
 	unsigned char *payload;
+	unsigned char fin;
 	enum WebSocketFrameType type;
 	size_t msg_len, in_len, header_sz;
-	struct evbuffer *input = bufferevent_get_input(evws->bufev);
+	struct evbuffer *input = bufferevent_get_input(bufev);
 
-	bufferevent_incref_and_lock_(evws->bufev);
+	bufferevent_incref_and_lock_(bufev);
 	while ((in_len = evbuffer_get_length(input))) {
 		unsigned char *data = evbuffer_pullup(input, in_len);
 		if (data == NULL) {
 			goto bailout;
 		}
 
-		type = get_ws_frame(data, in_len, &payload, &msg_len);
+		type = get_ws_frame(data, in_len, &payload, &msg_len, &fin);
 		if (type == INCOMPLETE_DATA) {
 			/* incomplete data received, wait for next chunk */
 			goto bailout;
 		}
+		if (type == ERROR_FRAME) {
+			evws_close(evws, WS_CR_PROTO_ERR);
+			goto bailout;
+		}
+		if (type == TOO_BIG_FRAME) {
+			evws_close(evws, WS_CR_DATA_TOO_BIG);
+			goto bailout;
+		}
+
 		header_sz = payload - data;
 		evbuffer_drain(input, header_sz);
-		data = evbuffer_pullup(input, -1);
 
 		switch (type) {
 		case TEXT_FRAME:
 		case BINARY_FRAME:
+			/* RFC 6455 section 5.4: a new non-control data frame cannot
+			 * begin while a fragmented message is still in progress. */
 			if (evws->incomplete_frames != NULL) {
+				evws_close(evws, WS_CR_PROTO_ERR);
+				goto bailout;
+			}
+			if (!fin) {
+				/* we received the first fragment and need to postpone
+				 * callback until the final continuation frame arrives */
 				if (ws_message_limit_exceeded_(evws, msg_len)) {
-					break;
+					goto bailout;
 				}
-				/* we already have incomplete frames in internal buffer
-				 * and need to concatenate them with final one */
-				evbuffer_add(evws->incomplete_frames, data, msg_len);
-
-				data = evbuffer_pullup(evws->incomplete_frames, -1);
-
-				evws->cb(evws, type, data,
-					evbuffer_get_length(evws->incomplete_frames), evws->cb_arg);
-				evbuffer_free(evws->incomplete_frames);
-				evws->incomplete_frames = NULL;
-			} else {
-				evws->cb(evws, type, data, msg_len, evws->cb_arg);
-			}
-			break;
-		case INCOMPLETE_FRAME:
-			/* we received full frame until get fin and need to
-			 * postpone callback until all data arrives */
-			if (evws->incomplete_frames == NULL) {
 				evws->incomplete_frames = evbuffer_new();
+				if (evws->incomplete_frames == NULL) {
+					evws_force_disconnect_(evws);
+					goto bailout;
+				}
+				evws->incomplete_frame_type = type;
+				if (evbuffer_remove_buffer(
+						input, evws->incomplete_frames, msg_len) < 0) {
+					evws_force_disconnect_(evws);
+					goto bailout;
+				}
+				continue;
 			}
-			if (evws->incomplete_frames == NULL) {
+			data = msg_len > 0 ? evbuffer_pullup(input, msg_len) : NULL;
+			if (msg_len > 0 && data == NULL) {
 				evws_force_disconnect_(evws);
-				break;
+				goto bailout;
+			}
+			evws->cb(evws, type, data, msg_len, evws->cb_arg);
+			if (bufev->readcb != ws_evhttp_read_cb) {
+				goto bailout;
+			}
+			evbuffer_drain(input, msg_len);
+			continue;
+		case CONTINUATION_FRAME: {
+			struct evbuffer *incomplete;
+			enum WebSocketFrameType msg_type;
+			size_t total_len;
+
+			/* RFC 6455 section 5.4: a continuation frame without an active
+			 * fragmented message is a protocol error. */
+			if (evws->incomplete_frames == NULL) {
+				evws_close(evws, WS_CR_PROTO_ERR);
+				goto bailout;
 			}
 			if (ws_message_limit_exceeded_(evws, msg_len)) {
-				break;
+				goto bailout;
 			}
-			evbuffer_remove_buffer(input, evws->incomplete_frames, msg_len);
+			if (evbuffer_remove_buffer(
+					input, evws->incomplete_frames, msg_len) < 0) {
+				evws_force_disconnect_(evws);
+				goto bailout;
+			}
+			if (!fin) {
+				continue;
+			}
+
+			incomplete = evws->incomplete_frames;
+			msg_type = evws->incomplete_frame_type;
+			evws->incomplete_frames = NULL;
+			evws->incomplete_frame_type = CONTINUATION_FRAME;
+
+			total_len = evbuffer_get_length(incomplete);
+			data = total_len > 0 ? evbuffer_pullup(incomplete, -1) : NULL;
+			if (total_len > 0 && data == NULL) {
+				evbuffer_free(incomplete);
+				evws_force_disconnect_(evws);
+				goto bailout;
+			}
+			evws->cb(evws, msg_type, data, total_len, evws->cb_arg);
+			evbuffer_free(incomplete);
+			if (bufev->readcb != ws_evhttp_read_cb) {
+				goto bailout;
+			}
 			continue;
+		}
 		case CLOSING_FRAME:
-		case ERROR_FRAME:
 			evws_force_disconnect_(evws);
-			break;
+			goto bailout;
 		case PING_FRAME:
 		case PONG_FRAME:
 			/* ping or pong frame */
 			break;
 		default:
 			event_warn("%s: unexpected frame type %d\n", __func__, type);
-			evws_force_disconnect_(evws);
+			evws_close(evws, WS_CR_PROTO_ERR);
+			goto bailout;
 		}
 		evbuffer_drain(input, msg_len);
 	}
 
 bailout:
-	bufferevent_decref_and_unlock_(evws->bufev);
+	bufferevent_decref_and_unlock_(bufev);
 }
 
 static void
