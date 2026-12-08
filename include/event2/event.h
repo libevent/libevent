@@ -719,6 +719,9 @@ struct event_base *event_base_new_with_config(const struct event_config *cfg);
   If there are any pending finalizer callbacks, this function will invoke
   them.
 
+  It is not safe to call this function from inside an event callback;
+  don't do that.
+
   @param eb an event_base to be freed
  */
 EVENT2_EXPORT_SYMBOL
