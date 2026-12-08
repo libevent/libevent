@@ -5756,7 +5756,7 @@ evhttp_uri_set_host(struct evhttp_uri *uri, const char *host)
 		len -= 2;
 		new_host = mm_realloc(uri->host, len+1);
 		if (!new_host) {
-			free(uri->host);
+			mm_free(uri->host);
 			uri->host = NULL;
 		} else {
 			memcpy(new_host, host+1, len);
