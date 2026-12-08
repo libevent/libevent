@@ -231,5 +231,7 @@ main(int argc, char **argv)
 			tv->tv_sec * 1000000L + tv->tv_usec);
 	}
 
+	(void)failures;
+
 	exit(0);
 }
