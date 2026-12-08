@@ -293,6 +293,7 @@ testcase_run_forked_(const struct testgroup_t *group,
 	int outcome_pipe[2];
 	pid_t pid;
 	(void)group;
+	(void)in_tinytest_main;
 
 	if (pipe(outcome_pipe))
 		perror("opening pipe");
