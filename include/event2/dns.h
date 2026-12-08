@@ -304,6 +304,9 @@ struct evdns_base * evdns_base_new(struct event_base *event_base, int flags);
   an empty result with the error flag set to DNS_ERR_SHUTDOWN. Otherwise,
   the requests will be silently discarded.
 
+  It is not safe to call this function from inside a callback.
+  Don't do that.
+
   @param base the evdns base to free
   @param fail_requests if zero, active requests will be aborted; if non-zero,
 		active requests will return DNS_ERR_SHUTDOWN.
