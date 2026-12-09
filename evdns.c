@@ -266,6 +266,7 @@ struct client_tcp_connection {
 
 struct nameserver {
 	evutil_socket_t socket;	 /* a connected UDP socket */
+	unsigned connection_free_count; /* How many times have we freed connection? */
 	struct tcp_connection *connection; /* intended for TCP support */
 	struct sockaddr_storage address;
 	ev_socklen_t addrlen;
@@ -646,12 +647,14 @@ new_tcp_connection(struct bufferevent *bev)
 
 /* Disconnect and free all associated data for the tcp connection in DNS client. */
 static void
-disconnect_and_free_connection(struct tcp_connection *conn)
+disconnect_and_free_connection(struct nameserver *ns)
 {
-	if (!conn)
+	if (!ns || !ns->connection)
 		return;
-	evdns_tcp_disconnect(conn);
-	mm_free(conn);
+	evdns_tcp_disconnect(ns->connection);
+	mm_free(ns->connection);
+	ns->connection = NULL;
+	++ns->connection_free_count;
 }
 
 /* This walks the list of inflight requests to find the */
@@ -771,8 +774,7 @@ nameserver_failed(struct nameserver *const ns, const char *msg, int err) {
 	ns->failed_times = 1;
 
 	if (ns->connection) {
-		disconnect_and_free_connection(ns->connection);
-		ns->connection = NULL;
+		disconnect_and_free_connection(ns);
 	} else if (err == ENOTCONN) {
 		/* XXX: If recvfrom results in ENOTCONN, the socket remains readable
 		 * which triggers another recvfrom. The observed behavior is 100% CPU use.
@@ -2759,8 +2761,7 @@ evdns_request_timeout_callback(evutil_socket_t fd, short events, void *arg) {
 	} else {
 		/* if request is using tcp connection, so tear connection */
 		if (req->handle->tcp_flags & DNS_QUERY_USEVC) {
-			disconnect_and_free_connection(req->ns->connection);
-			req->ns->connection = NULL;
+			disconnect_and_free_connection(req->ns);
 
 			/* client can have the only connection to DNS server */
 			retransmit_all_tcp_requests_for(req->ns);
@@ -2829,7 +2830,7 @@ evdns_tcp_connect_if_disconnected(struct nameserver *server)
 	if (conn && conn->state != TS_DISCONNECTED && conn->bev != NULL)
 		return 0;
 
-	disconnect_and_free_connection(conn);
+	disconnect_and_free_connection(server);
 	conn = new_tcp_connection(bufferevent_socket_new(server->base->event_base, -1, BEV_OPT_CLOSE_ON_FREE));
 	if (!conn)
 		return 2;
@@ -2858,14 +2859,15 @@ client_tcp_read_packet_cb(struct bufferevent *bev, void *ctx)
 	int msg_len = 0;
 	struct nameserver *server = (struct nameserver*)ctx;
 	struct tcp_connection *conn;
+	unsigned ct;
 	EVUTIL_ASSERT(server && bev);
 	EVDNS_LOCK(server->base);
 	conn = server->connection;
+	ct = server->connection_free_count;
 
 	while (1) {
 		if (tcp_read_message(conn, &msg, &msg_len)) {
-			disconnect_and_free_connection(server->connection);
-			server->connection = NULL;
+			disconnect_and_free_connection(server);
 			EVDNS_UNLOCK(server->base);
 			return;
 		}
@@ -2877,12 +2879,17 @@ client_tcp_read_packet_cb(struct bufferevent *bev, void *ctx)
 		reply_parse(server->base, msg, msg_len);
 		mm_free(msg);
 		msg = NULL;
-		if (server->connection != conn) {
+		if (server->connection != conn || server->connection_free_count != ct) {
 			/* reply_parse() can drop this connection: a SERVFAIL
 			 * reply tears it down and retransmits the request over
 			 * a freshly created one, so conn is freed whether or
 			 * not server->connection is NULL by now. Stop reading
 			 * from it. */
+			/*
+			 * Note that we check `conn` _and_ connection_free_count:
+			 * It's possible that `conn` was freed, but that a
+			 * new connection was allocated at the same address!
+			 */
 			EVDNS_UNLOCK(server->base);
 			return;
 		}
@@ -2906,11 +2913,9 @@ client_tcp_event_cb(struct bufferevent *bev, short events, void *ctx) {
 	log(EVDNS_LOG_DEBUG, "Event %d on connection %p", events, (void *)conn);
 
 	if (events & (BEV_EVENT_TIMEOUT)) {
-		disconnect_and_free_connection(server->connection);
-		server->connection = NULL;
+		disconnect_and_free_connection(server);
 	} else if (events & (BEV_EVENT_EOF | BEV_EVENT_ERROR)) {
-		disconnect_and_free_connection(server->connection);
-		server->connection = NULL;
+		disconnect_and_free_connection(server);
 	} else if (events & BEV_EVENT_CONNECTED) {
 		EVUTIL_ASSERT (conn->state == TS_CONNECTING);
 		conn->state = TS_CONNECTED;
@@ -2955,8 +2960,7 @@ evdns_request_transmit_through_tcp(struct request *req, struct nameserver *serve
 	return 0;
 fail:
 	log(EVDNS_LOG_WARN, "Failed to send request %p via tcp connection %p", (void *)req, (void *)conn);
-	disconnect_and_free_connection(server->connection);
-	server->connection = NULL;
+	disconnect_and_free_connection(server);
 	return 2;
 }
 
@@ -3153,8 +3157,8 @@ evdns_base_clear_nameservers_and_suspend(struct evdns_base *base)
 	}
 	while (1) {
 		struct nameserver *next = server->next;
-		disconnect_and_free_connection(server->connection);
-		server->connection = NULL;
+		disconnect_and_free_connection(server);
+
 		(void) event_del(&server->event);
 		if (evtimer_initialized(&server->timeout_event))
 			(void) evtimer_del(&server->timeout_event);
@@ -5004,7 +5008,7 @@ evdns_nameserver_free(struct nameserver *server)
 		server->probe_request = NULL;
 	}
 	event_debug_unassign(&server->timeout_event);
-	disconnect_and_free_connection(server->connection);
+	disconnect_and_free_connection(server);
 	mm_free(server);
 }
 
