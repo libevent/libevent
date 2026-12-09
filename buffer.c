@@ -1774,6 +1774,11 @@ evbuffer_add(struct evbuffer *buf, const void *data_in, size_t datlen)
 	if (datlen > EV_SIZE_MAX - buf->total_len) {
 		goto done;
 	}
+	if (datlen == 0) {
+		/* Avoid extra work (and possibly bogus memcpy). */
+		result = 0;
+		goto done;
+	}
 
 	if (*buf->last_with_datap == NULL) {
 		chain = buf->last;

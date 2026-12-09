@@ -472,11 +472,19 @@ int
 evtag_unmarshal(struct evbuffer *src, ev_uint32_t *ptag, struct evbuffer *dst)
 {
 	int len;
+	const unsigned char *data;
 
 	if ((len = evtag_unmarshal_header(src, ptag)) == -1)
 		return (-1);
 
-	if (evbuffer_add(dst, evbuffer_pullup(src, len), len) == -1)
+	if (len == 0)
+		return (0);
+
+	data = evbuffer_pullup(src, len);
+	if (! data)
+		return (-1);
+
+	if (evbuffer_add(dst, data, len) == -1)
 		return (-1);
 
 	evbuffer_drain(src, len);
