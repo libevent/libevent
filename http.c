@@ -3106,6 +3106,14 @@ evhttp_make_request(struct evhttp_connection *evcon,
     struct evhttp_request *req,
     enum evhttp_cmd_type type, const char *uri)
 {
+	if (strpbrk(uri, "\r\n") != NULL) {
+		/* A CR or LF would end the request line early and send the
+		 * rest of the URI as request headers or as another request. */
+		event_debug(("%s: dropping illegal uri\n", __func__));
+		evhttp_request_free_auto(req);
+		return (-1);
+	}
+
 	/* We are making a request */
 	req->kind = EVHTTP_REQUEST;
 	req->type = type;
@@ -3567,6 +3575,12 @@ evhttp_response_code_(struct evhttp_request *req, int code, const char *reason)
 	req->response_code = code;
 	if (req->response_code_line != NULL)
 		mm_free(req->response_code_line);
+	if (reason != NULL && strpbrk(reason, "\r\n") != NULL) {
+		/* A CR or LF would end the status line early and turn the
+		 * rest of the reason phrase into response headers. */
+		event_debug(("%s: dropping illegal reason phrase\n", __func__));
+		reason = NULL;
+	}
 	if (reason == NULL)
 		reason = evhttp_response_phrase_internal(code);
 	req->response_code_line = mm_strdup(reason);
