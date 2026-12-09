@@ -494,6 +494,122 @@ end:
 		evdns_base_free(base, 0);
 }
 
+/* A query whose answer cannot be encoded into the reply buffer: the owner
+ * name of the A record is longer than the 255 bytes a DNS name may occupy,
+ * so dnsname_to_labels() refuses it after only the header and the question
+ * section have been written. The reply must be cut back to what was written
+ * instead of being padded out to the client's UDP reply size. */
+static const unsigned char dns_unencodable_query[] = {
+	0x12, 0x34,		/* transaction id */
+	0x01, 0x00,		/* standard query, recursion desired */
+	0x00, 0x01,		/* one question */
+	0x00, 0x00,		/* no answers */
+	0x00, 0x00,		/* no authority */
+	0x00, 0x00,		/* no additional */
+	0x01, 'a', 0x00,	/* QNAME "a." */
+	0x00, 0x01,		/* QTYPE A */
+	0x00, 0x01		/* QCLASS IN */
+};
+
+static void
+dns_unencodable_answer_cb(struct evdns_server_request *req, void *data)
+{
+	char name[300];
+	struct in_addr ans;
+	unsigned i;
+
+	for (i = 0; i < sizeof(name) - 1; ++i)
+		name[i] = (i % 16 == 15) ? '.' : 'a';
+	name[sizeof(name) - 1] = '\0';
+	ans.s_addr = htonl(0x7f000001UL);
+
+	evdns_server_request_add_a_reply(req, name, 1, &ans.s_addr, 10);
+	evdns_server_request_respond(req, 0);
+}
+
+static int dns_short_reply_len = -1;
+static unsigned char dns_short_reply[2048];
+
+static void
+dns_short_reply_read_cb(evutil_socket_t fd, short what, void *arg)
+{
+	dns_short_reply_len = recvfrom(fd, (char *)dns_short_reply,
+	    sizeof(dns_short_reply), 0, NULL, NULL);
+	event_base_loopexit(arg, NULL);
+}
+
+static void
+dns_server_short_reply_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct event_base *base = data->base;
+	evutil_socket_t ssock = -1, csock = -1;
+	struct sockaddr_in my_addr;
+	struct sockaddr_storage ss;
+	ev_socklen_t slen;
+	struct evdns_server_port *port = NULL;
+	struct event *read_event = NULL;
+	struct timeval tv = { 5, 0 };
+
+	ssock = socket(AF_INET, SOCK_DGRAM, 0);
+	if (ssock < 0) {
+		tt_abort_perror("socket");
+	}
+	evutil_make_socket_nonblocking(ssock);
+
+	memset(&my_addr, 0, sizeof(my_addr));
+	my_addr.sin_family = AF_INET;
+	my_addr.sin_port = 0; /* kernel picks */
+	my_addr.sin_addr.s_addr = htonl(0x7f000001UL);
+	if (bind(ssock, (struct sockaddr *)&my_addr, sizeof(my_addr)) < 0) {
+		tt_abort_perror("bind");
+	}
+	slen = sizeof(ss);
+	if (getsockname(ssock, (struct sockaddr *)&ss, &slen) < 0) {
+		tt_abort_perror("getsockname");
+	}
+
+	port = evdns_add_server_port_with_base(base, ssock, 0,
+	    dns_unencodable_answer_cb, NULL);
+	tt_assert(port);
+
+	csock = socket(AF_INET, SOCK_DGRAM, 0);
+	if (csock < 0) {
+		tt_abort_perror("socket");
+	}
+	evutil_make_socket_nonblocking(csock);
+	read_event = event_new(base, csock, EV_READ,
+	    dns_short_reply_read_cb, base);
+	tt_assert(read_event);
+	tt_int_op(event_add(read_event, &tv), ==, 0);
+
+	tt_int_op(sendto(csock, (const char *)dns_unencodable_query,
+		sizeof(dns_unencodable_query), 0, (struct sockaddr *)&ss, slen),
+	    ==, (int)sizeof(dns_unencodable_query));
+
+	event_base_dispatch(base);
+
+	tt_int_op(dns_short_reply_len, >, 0);
+	tt_int_op(dns_short_reply[0], ==, 0x12);
+	tt_int_op(dns_short_reply[1], ==, 0x34);
+	/* TC, because the answer did not fit. */
+	tt_assert(dns_short_reply[2] & 0x02);
+	/* Nothing past the question section was ever written. */
+	tt_int_op(dns_short_reply_len, <, 512);
+
+end:
+	if (read_event) {
+		event_del(read_event);
+		event_free(read_event);
+	}
+	if (port)
+		evdns_close_server_port(port);
+	if (ssock >= 0)
+		evutil_closesocket(ssock);
+	if (csock >= 0)
+		evutil_closesocket(csock);
+}
+
 static int n_replies_left;
 static struct event_base *exit_base;
 static struct evdns_server_port *exit_port;
@@ -3462,6 +3578,9 @@ struct testcase_t dns_testcases[] = {
 	{ "leak_cancel_and_resume_send_err", test_dbg_leak_cancel_and_resume_send_err_,
 	  TT_FORK, &testleak_funcs, NULL },
 #endif
+
+	{ "server_short_reply", dns_server_short_reply_test,
+	  TT_FORK|TT_NEED_BASE, &basic_setup, NULL },
 
 	{ "client_fail_requests", dns_client_fail_requests_test,
 	  TT_FORK|TT_NEED_BASE|TT_NO_LOGS, &basic_setup, NULL },
