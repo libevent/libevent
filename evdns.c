@@ -2857,9 +2857,10 @@ client_tcp_read_packet_cb(struct bufferevent *bev, void *ctx)
 	u8 *msg = NULL;
 	int msg_len = 0;
 	struct nameserver *server = (struct nameserver*)ctx;
-	struct tcp_connection *conn = server->connection;
+	struct tcp_connection *conn;
 	EVUTIL_ASSERT(server && bev);
 	EVDNS_LOCK(server->base);
+	conn = server->connection;
 
 	while (1) {
 		if (tcp_read_message(conn, &msg, &msg_len)) {
