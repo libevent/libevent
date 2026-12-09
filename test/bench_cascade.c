@@ -133,6 +133,8 @@ run_once(int num_pipes)
 	free(pipes);
 	free(events);
 
+	(void) fired;
+
 	return (&te);
 }
 
