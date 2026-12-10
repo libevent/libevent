@@ -130,7 +130,7 @@ jobs:
 
   doxygen-job:
     permissions:
-      contents: write  # for Git to git push
+      contents: read  # for checkout
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
