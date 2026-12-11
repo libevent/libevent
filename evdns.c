@@ -1905,6 +1905,12 @@ dnslabel_table_add(struct dnslabel_table *table, const char *label, off_t pos)
 	int p;
 	if (table->n_labels == MAX_LABELS)
 		return (-1);
+	/* A compression pointer only carries a 14 bit offset (RFC 1035
+	 * section 4.1.4), so a label that starts past that can never be
+	 * pointed at: remembering it makes dnsname_to_labels() emit
+	 * pos|0xc000, which refers to pos&0x3fff instead. */
+	if (pos > 0x3fff)
+		return (-1);
 	v = mm_strdup(label);
 	if (v == NULL)
 		return (-1);
