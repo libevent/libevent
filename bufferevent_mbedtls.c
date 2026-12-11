@@ -68,6 +68,11 @@ mbedtls_context_free(void *ssl, int flags)
 		bufferevent_mbedtls_dyncontext_free(ctx->ssl);
 	mm_free(ctx);
 }
+static void
+mbedtls_context_free_raw(void *ssl)
+{
+	bufferevent_mbedtls_dyncontext_free(ssl);
+}
 static int
 mbedtls_context_renegotiate(void *ssl)
 {
@@ -120,6 +125,10 @@ static void
 mbedtls_set_ssl_noops(void *ssl)
 {
 }
+static void
+mbedtls_bev_noops(struct bufferevent_ssl *bev)
+{
+}
 static int
 mbedtls_handshake_is_ok(int err)
 {
@@ -138,9 +147,8 @@ mbedtls_is_want_write(int err)
 }
 
 static evutil_socket_t
-be_mbedtls_get_fd(void *ssl)
+be_mbedtls_get_fd(struct bufferevent_ssl *bev)
 {
-	struct bufferevent_ssl *bev = ssl;
 	struct mbedtls_context *ctx = bev->ssl;
 	return ctx->net.fd;
 }
@@ -307,7 +315,7 @@ bufferevent_get_mbedtls_error(struct bufferevent *bufev)
 static struct le_ssl_ops le_mbedtls_ops = {
 	mbedtls_context_init,
 	mbedtls_context_free,
-	(void (*)(void *))bufferevent_mbedtls_dyncontext_free,
+	mbedtls_context_free_raw,
 	mbedtls_context_renegotiate,
 	mbedtls_context_write,
 	mbedtls_context_read,
@@ -323,8 +331,8 @@ static struct le_ssl_ops le_mbedtls_ops = {
 	mbedtls_is_want_write,
 	be_mbedtls_get_fd,
 	be_mbedtls_bio_set_fd,
-	(void (*)(struct bufferevent_ssl *))mbedtls_set_ssl_noops,
-	(void (*)(struct bufferevent_ssl *))mbedtls_set_ssl_noops,
+	mbedtls_bev_noops,
+	mbedtls_bev_noops,
 	conn_closed,
 	print_err,
 };
