@@ -308,6 +308,7 @@ struct evdns_server_port {
 	struct evconnlistener *listener;
 	LIST_HEAD(client_list, client_tcp_connection) client_connections;
 	unsigned client_connections_count;
+	unsigned tcp_client_free_count; /* How many times have we freed a tcp client? */
 	unsigned max_client_connections;
 	struct timeval tcp_idle_timeout;
 
@@ -613,6 +614,7 @@ evdns_remove_tcp_client(struct evdns_server_port *port, struct client_tcp_connec
 	evdns_tcp_disconnect(&client->connection);
 	LIST_REMOVE(client, next);
 	mm_free(client);
+	++port->tcp_client_free_count;
 	--port->client_connections_count;
 	--port->refcnt;
 	return 0;
@@ -2193,18 +2195,22 @@ server_tcp_read_packet_cb(struct bufferevent *bev, void *ctx)
 	struct client_tcp_connection *client = (struct client_tcp_connection *)ctx;
 	struct evdns_server_port *port = client->port;
 	struct tcp_connection *conn = &client->connection;
+	unsigned ct;
 	EVUTIL_ASSERT(port && bev);
 	EVDNS_LOCK(port);
+	/* Hold a reference to the port for the duration of this callback:
+	 * request_parse() can drop the application's reference (for
+	 * example when the application closes the port from its request
+	 * callback), and the port must not be freed before we have
+	 * unlocked it below. */
+	port->refcnt++;
+	ct = port->tcp_client_free_count;
 
 	while (1) {
 		if (tcp_read_message(conn, &msg, &msg_len)) {
 			log(EVDNS_LOG_MSG, "Closing client connection %p due to error", (void *)bev);
 			evdns_remove_tcp_client(port, client);
-			rc = port->refcnt;
-			EVDNS_UNLOCK(port);
-			if (!rc)
-				server_port_free(port);
-			return;
+			goto out;
 		}
 
 		/* Only part of the message was received. */
@@ -2214,13 +2220,32 @@ server_tcp_read_packet_cb(struct bufferevent *bev, void *ctx)
 		request_parse(msg, msg_len, port, NULL, 0, client);
 		mm_free(msg);
 		msg = NULL;
+		if (port->tcp_client_free_count != ct) {
+			/* request_parse() can drop this client: a failed
+			 * reply write removes it, and the application may
+			 * close the whole port from its request callback,
+			 * which frees every client including this one.
+			 * evdns_remove_tcp_client() also frees the
+			 * bufferevent, so conn and bev are gone too.
+			 * Stop reading from them.
+			 *
+			 * Note that we check the free count, not the
+			 * client pointer: it is possible that the client
+			 * was freed, but that a new client was allocated
+			 * at the same address. */
+			goto out;
+		}
 		conn->awaiting_packet_size = 0;
 	}
 
 	bufferevent_setwatermark(bev, EV_READ,
 			conn->awaiting_packet_size ? conn->awaiting_packet_size : sizeof(ev_uint16_t), 0);
 	bufferevent_setcb(bev, server_tcp_read_packet_cb, NULL, server_tcp_event_cb, ctx);
+out:
+	rc = --port->refcnt;
 	EVDNS_UNLOCK(port);
+	if (!rc)
+		server_port_free(port);
 }
 
 static void
