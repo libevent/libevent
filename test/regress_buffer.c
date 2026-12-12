@@ -2956,6 +2956,56 @@ cleanup_passthrough(const struct testcase_t *testcase, void *ptr)
 	return 1;
 }
 
+static void
+test_evbuffer_get_contiguous_space(void *ptr)
+{
+	struct evbuffer *buf = NULL;
+	static const char hello[] = "hello";
+	static char big[8192];
+
+	buf = evbuffer_new();
+	evbuffer_validate(buf);
+
+	/* An empty buffer has no contiguous bytes. */
+	tt_int_op(evbuffer_get_contiguous_space(buf), ==, 0);
+
+	/* A single small addition forms the first chain, so all of it
+	 * is contiguous. */
+	tt_int_op(evbuffer_add_reference(buf, hello, 5, NULL, NULL), ==, 0);
+	evbuffer_validate(buf);
+	tt_int_op(evbuffer_get_length(buf), ==, 5);
+	tt_int_op(evbuffer_get_contiguous_space(buf), ==, 5);
+
+	/* Data added afterwards goes into a new chain: the total length
+	 * grows, but the contiguous space in the first chain does not. */
+	memset(big, 'x', sizeof(big));
+	tt_int_op(evbuffer_add(buf, big, sizeof(big)), ==, 0);
+	evbuffer_validate(buf);
+	tt_int_op(evbuffer_get_length(buf), ==, 5 + (int)sizeof(big));
+	tt_int_op(evbuffer_get_contiguous_space(buf), ==, 5);
+
+	/* Draining from the front shrinks the first chain. */
+	tt_int_op(evbuffer_drain(buf, 2), ==, 0);
+	evbuffer_validate(buf);
+	tt_int_op(evbuffer_get_contiguous_space(buf), ==, 3);
+
+	/* Pulling the whole buffer up makes all of it contiguous. */
+	tt_ptr_op(evbuffer_pullup(buf, -1), !=, NULL);
+	evbuffer_validate(buf);
+	tt_int_op(evbuffer_get_contiguous_space(buf), ==,
+	    evbuffer_get_length(buf));
+
+	/* Draining everything returns to the empty case. */
+	evbuffer_drain(buf, evbuffer_get_length(buf));
+	evbuffer_validate(buf);
+	tt_int_op(evbuffer_get_length(buf), ==, 0);
+	tt_int_op(evbuffer_get_contiguous_space(buf), ==, 0);
+
+ end:
+	if (buf)
+		evbuffer_free(buf);
+}
+
 static const struct testcase_setup_t nil_setup = {
 	setup_passthrough,
 	cleanup_passthrough
@@ -3006,6 +3056,7 @@ struct testcase_t evbuffer_testcases[] = {
 	{ "copyout", test_evbuffer_copyout, 0, NULL, NULL},
 	{ "file_segment_add_cleanup_cb", test_evbuffer_file_segment_add_cleanup_cb, 0, NULL, NULL },
 	{ "pullup_with_empty", test_evbuffer_pullup_with_empty, 0, NULL, NULL },
+	{ "get_contiguous_space", test_evbuffer_get_contiguous_space, 0, NULL, NULL } },
 #ifndef EVENT__DISABLE_MM_REPLACEMENT
 	{ "add_file_leak1", test_evbuffer_add_file_leak1, TT_NO_LOGS, NULL, NULL },
 #endif
