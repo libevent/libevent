@@ -3056,7 +3056,7 @@ struct testcase_t evbuffer_testcases[] = {
 	{ "copyout", test_evbuffer_copyout, 0, NULL, NULL},
 	{ "file_segment_add_cleanup_cb", test_evbuffer_file_segment_add_cleanup_cb, 0, NULL, NULL },
 	{ "pullup_with_empty", test_evbuffer_pullup_with_empty, 0, NULL, NULL },
-	{ "get_contiguous_space", test_evbuffer_get_contiguous_space, 0, NULL, NULL } },
+	{ "get_contiguous_space", test_evbuffer_get_contiguous_space, 0, NULL, NULL },
 #ifndef EVENT__DISABLE_MM_REPLACEMENT
 	{ "add_file_leak1", test_evbuffer_add_file_leak1, TT_NO_LOGS, NULL, NULL },
 #endif
