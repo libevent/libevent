@@ -2511,6 +2511,57 @@ end:
 	;
 }
 
+static void
+get_priority_cb(evutil_socket_t fd, short events, void *arg)
+{
+(void)fd;
+(void)events;
+(void)arg;
+}
+
+/* The priority getters event_base_get_npriorities() and
+ * event_get_priority() are documented public APIs, but previously had
+  * no test coverage at all.  Check the documented contract: a fresh
+   * base has one priority, event_base_priority_init() changes the
+    * count (and rejects out-of-range counts), new events start at the
+	 * middle priority, and event_priority_set() is reflected by
+	  * event_get_priority(). */
+static void
+test_get_priority(void *data_)
+{
+struct basic_test_data *data = data_;
+struct event_base *base = data->base;
+struct event *ev = NULL;
+
+	/* A newly created base has a single priority. */
+tt_int_op(event_base_get_npriorities(base), ==, 1);
+
+/* Out-of-range counts are rejected and change nothing. */
+tt_int_op(event_base_priority_init(base, 0), ==, -1);
+tt_int_op(event_base_priority_init(base, EVENT_MAX_PRIORITIES), ==, -1);
+tt_int_op(event_base_get_npriorities(base), ==, 1);
+
+tt_int_op(event_base_priority_init(base, 8), ==, 0);
+tt_int_op(event_base_get_npriorities(base), ==, 8);
+
+/* By default, a new event gets the middle priority. */
+ev = event_new(base, -1, EV_TIMEOUT, get_priority_cb, NULL);
+tt_assert(ev);
+tt_int_op(event_get_priority(ev), ==, 4);
+
+	/* An explicitly assigned priority is reported back, and
+	 * out-of-range assignments are rejected. */
+tt_int_op(event_priority_set(ev, 2), ==, 0);
+tt_int_op(event_get_priority(ev), ==, 2);
+tt_int_op(event_priority_set(ev, 8), ==, -1);
+tt_int_op(event_priority_set(ev, -1), ==, -1);
+tt_int_op(event_get_priority(ev), ==, 2);
+
+end:
+if (ev)
+	event_free(ev);
+}
+
 
 static void
 test_multiple_cb(evutil_socket_t fd, short event, void *arg)
@@ -3691,6 +3742,7 @@ struct testcase_t main_testcases[] = {
 	  TT_FORK|TT_NEED_BASE|TT_RETRIABLE, &basic_setup, NULL },
 	LEGACY(priorities, TT_FORK|TT_NEED_BASE),
 	BASIC(priority_active_inversion, TT_FORK|TT_NEED_BASE),
+BASIC(get_priority, TT_FORK|TT_NEED_BASE),
 	{ "common_timeout", test_common_timeout, TT_FORK|TT_NEED_BASE|TT_RETRIABLE,
 	  &basic_setup, NULL },
 
