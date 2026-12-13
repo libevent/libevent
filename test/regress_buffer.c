@@ -1165,7 +1165,7 @@ test_evbuffer_add_file(void *ptr)
 	int want_ismapping = -1, want_cansendfile = -1;
 	unsigned flags = 0;
 	int use_segment = 1, use_bigfile = 0, map_from_offset = 0,
-	    view_from_offset = 0;
+	    map_to_end = 0, view_from_offset = 0;
 	struct evbuffer_file_segment *seg = NULL;
 	ev_off_t starting_offset = 0, mapping_len = -1;
 	ev_off_t segment_offset = 0, segment_len = -1;
@@ -1192,6 +1192,12 @@ test_evbuffer_add_file(void *ptr)
 		 * from a point other than byte 0 and ending somewhere other
 		 * than the last byte.  Otherwise we map the whole thing */
 		map_from_offset = 1;
+	}
+	if (strstr(impl, "map_to_end")) {
+		/* If map_to_end is set, we build the file segment starting
+		 * from a point other than byte 0, and pass -1 as its length
+		 * so that it runs to the end of the file. */
+		map_to_end = 1;
 	}
 	if (strstr(impl, "offset_in_segment")) {
 		/* If offset_in_segment is set, we add a subsection of the
@@ -1248,6 +1254,11 @@ test_evbuffer_add_file(void *ptr)
 		mapping_len = datalen / 2 - 1;
 		expect_data = data + starting_offset;
 		expect_len = mapping_len;
+	} else if (map_to_end) {
+		starting_offset = datalen/4 + 1;
+		mapping_len = -1;
+		expect_data = data + starting_offset;
+		expect_len = datalen - starting_offset;
 	} else {
 		expect_data = data;
 		expect_len = datalen;
@@ -1298,6 +1309,7 @@ test_evbuffer_add_file(void *ptr)
 	}
 
 	evbuffer_validate(src);
+	tt_int_op(evbuffer_get_length(src), ==, expect_len);
 
 	addfile_test_event_base = base;
 	addfile_test_done_writing = 0;
@@ -3028,6 +3040,10 @@ struct testcase_t evbuffer_testcases[] = {
 	ADDFILE_TEST_GROUP("add_file_offset", "bigfile map_offset"),
 	ADDFILE_TEST("add_file_offset_nosegment",
 	    "default nosegment bigfile map_offset"),
+
+	ADDFILE_TEST_GROUP("add_file_offset_to_end", "bigfile map_to_end"),
+	ADDFILE_TEST("add_file_offset_to_end_nosegment",
+	    "default nosegment bigfile map_to_end"),
 
 	ADDFILE_TEST_GROUP("add_file_offset2", "bigfile offset_in_segment"),
 

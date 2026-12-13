@@ -3018,8 +3018,10 @@ evbuffer_file_segment_new(
 	seg->cleanup_cb_arg = NULL;
 	if (length == -1) {
 		length = evutil_fd_filesize(fd);
-		if (length == -1)
+		if (length == -1 || offset < 0)
 			goto err;
+		/* The segment runs from offset to the end of the file. */
+		length -= offset;
 	}
 	seg->length = length;
 
