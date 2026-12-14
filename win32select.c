@@ -104,16 +104,24 @@ static int
 grow_fd_sets(struct win32op *op, unsigned new_num_fds)
 {
 	size_t size;
+	size_t n = new_num_fds;
+	struct win_fd_set *readset_in, *writeset_in;
 
 	EVUTIL_ASSERT(new_num_fds >= op->readset_in->fd_count &&
 	       new_num_fds >= op->writeset_in->fd_count);
 	EVUTIL_ASSERT(new_num_fds >= 1);
 
-	size = FD_SET_ALLOC_SIZE(new_num_fds);
-	if (!(op->readset_in = mm_realloc(op->readset_in, size)))
+	if (n < 1 ||
+	    n - 1 > (EV_SIZE_MAX - sizeof(struct win_fd_set)) / sizeof(SOCKET))
 		return (-1);
-	if (!(op->writeset_in = mm_realloc(op->writeset_in, size)))
+
+	size = FD_SET_ALLOC_SIZE(n);
+	if (!(readset_in = mm_realloc(op->readset_in, size)))
 		return (-1);
+	op->readset_in = readset_in;
+	if (!(writeset_in = mm_realloc(op->writeset_in, size)))
+		return (-1);
+	op->writeset_in = writeset_in;
 	op->resize_out_sets = 1;
 	op->num_fds_in_fd_sets = new_num_fds;
 	return (0);
@@ -131,6 +139,8 @@ do_fd_set(struct win32op *op, struct idx_info *ent, evutil_socket_t s, int read)
 			return (0);
 	}
 	if (set->fd_count == op->num_fds_in_fd_sets) {
+		if (op->num_fds_in_fd_sets > (unsigned)INT_MAX / 2)
+			return (-1);
 		if (grow_fd_sets(op, op->num_fds_in_fd_sets*2))
 			return (-1);
 		/* set pointer will have changed and needs reiniting! */
@@ -286,13 +296,17 @@ win32_dispatch(struct event_base *base, struct timeval *tv)
 	SOCKET s;
 
 	if (win32op->resize_out_sets) {
-		size_t size = FD_SET_ALLOC_SIZE(win32op->num_fds_in_fd_sets);
-		if (!(win32op->readset_out = mm_realloc(win32op->readset_out, size)))
+		size_t size = FD_SET_ALLOC_SIZE((size_t)win32op->num_fds_in_fd_sets);
+		struct win_fd_set *readset_out, *exset_out, *writeset_out;
+		if (!(readset_out = mm_realloc(win32op->readset_out, size)))
 			return (-1);
-		if (!(win32op->exset_out = mm_realloc(win32op->exset_out, size)))
+		win32op->readset_out = readset_out;
+		if (!(exset_out = mm_realloc(win32op->exset_out, size)))
 			return (-1);
-		if (!(win32op->writeset_out = mm_realloc(win32op->writeset_out, size)))
+		win32op->exset_out = exset_out;
+		if (!(writeset_out = mm_realloc(win32op->writeset_out, size)))
 			return (-1);
+		win32op->writeset_out = writeset_out;
 		win32op->resize_out_sets = 0;
 	}
 
