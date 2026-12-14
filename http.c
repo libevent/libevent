@@ -2508,7 +2508,12 @@ evhttp_get_body_length(struct evhttp_request *req)
 	} else {
 		char *endp;
 		ev_int64_t ntoread = evutil_strtoll(content_length, &endp, 10);
-		if (*content_length == '\0' || *endp != '\0' || ntoread < 0) {
+		/* RFC 9110 section 8.6 defines Content-Length as 1*DIGIT, but
+		 * evutil_strtoll() also takes leading whitespace and a "+" or
+		 * "-" sign.  Check the digits ourselves, the way the chunk
+		 * size is checked in evhttp_handle_chunked_read(). */
+		if (*content_length == '\0' || *endp != '\0' || ntoread < 0 ||
+		    content_length[strspn(content_length, "0123456789")] != '\0') {
 			event_debug(("%s: illegal content length: %s",
 				__func__, content_length));
 			return (-1);

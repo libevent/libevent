@@ -2744,6 +2744,64 @@ http_failure_test(void *arg)
 }
 
 static void
+http_bad_content_length_readcb(struct bufferevent *bev, void *arg)
+{
+	const char *what = "400 Bad Request";
+	if (evbuffer_contains(bufferevent_get_input(bev), what)) {
+		test_ok = 1;
+		bufferevent_disable(bev, EV_READ);
+		event_base_loopexit(arg, NULL);
+	}
+}
+
+/*
+ * RFC 9110 section 8.6 defines Content-Length as 1*DIGIT, so a value such as
+ * "+5" must not be used to frame a body.
+ */
+static void
+http_bad_content_length_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct bufferevent *bev = NULL;
+	evutil_socket_t fd = EVUTIL_INVALID_SOCKET;
+	const char *http_request;
+	ev_uint16_t port = 0;
+	struct evhttp *http = http_setup(&port, data->base, 0);
+
+	test_ok = 0;
+
+	fd = http_connect("127.0.0.1", port);
+	tt_assert(fd != EVUTIL_INVALID_SOCKET);
+
+	bev = bufferevent_socket_new(data->base, fd, 0);
+	tt_assert(bev);
+
+	bufferevent_setcb(bev, http_bad_content_length_readcb, http_writecb,
+	    http_errorcb, data->base);
+
+	http_request =
+	    "POST /test HTTP/1.1\r\n"
+	    "Host: somehost\r\n"
+	    "Content-Length: +5\r\n"
+	    "\r\n"
+	    "HELLO";
+
+	bufferevent_write(bev, http_request, strlen(http_request));
+
+	event_base_dispatch(data->base);
+
+	tt_int_op(test_ok, ==, 1);
+
+ end:
+	if (bev)
+		bufferevent_free(bev);
+	if (http)
+		evhttp_free(http);
+	if (fd >= 0)
+		evutil_closesocket(fd);
+}
+
+static void
 close_detect_done(struct evhttp_request *req, void *arg)
 {
 	struct timeval tv;
@@ -6206,6 +6264,7 @@ struct testcase_t http_testcases[] = {
 	HTTP(custom),
 	HTTP(allowed_methods),
 	HTTP(failure),
+	HTTP(bad_content_length),
 	HTTP(connection),
 	HTTP(persist_connection),
 	HTTP(autofree_connection),
