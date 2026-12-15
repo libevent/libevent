@@ -5210,6 +5210,8 @@ bracket_addr_ok(const char *s, const char *eos)
 		if (*s != '.')
 			return 0;
 		++s;
+		if (s >= eos) /* require at least one char after the dot */
+			return 0;
 		while (s < eos) {
 			if (CHAR_IS_UNRESERVED(*s) ||
 			    strchr(SUBDELIMS, *s) ||
@@ -5782,7 +5784,7 @@ evhttp_uri_set_unixsocket(struct evhttp_uri *uri, const char *unixsocket)
 int
 evhttp_uri_set_port(struct evhttp_uri *uri, int port)
 {
-	if (port < -1)
+	if (port < -1 || port > 65535)
 		return -1;
 	uri->port = port;
 	return 0;
