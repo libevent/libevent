@@ -3157,6 +3157,8 @@ http_parse_uri_test(void *arg)
 	BAD("http://[v5.fo%o]/");
 	BAD("http://[v5X]/");
 	BAD("http://[v5]/");
+	BAD("http://[v5.]/");
+	BAD("http://www.example.com:65536/");
 	BAD("http://[]/");
 	BAD("http://f\x01red@www.example.com/");
 	BAD("http://f%0red@www.example.com/");
@@ -3203,7 +3205,9 @@ http_parse_uri_test(void *arg)
 	tt_want(-1 == evhttp_uri_set_host(uri,"[1.2.3.4]"));
 	tt_want(-1 == evhttp_uri_set_host(uri,"["));
 	tt_want(-1 == evhttp_uri_set_host(uri,"www.[foo].com"));
+	tt_want(-1 == evhttp_uri_set_host(uri,"[v5.]"));
 	tt_want(-1 == evhttp_uri_set_port(uri,-3));
+	tt_want(-1 == evhttp_uri_set_port(uri,65536));
 	tt_want(-1 == evhttp_uri_set_path(uri,"hello?world"));
 	tt_want(-1 == evhttp_uri_set_query(uri,"hello#world"));
 	tt_want(-1 == evhttp_uri_set_fragment(uri,"hello#world"));
