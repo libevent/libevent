@@ -4899,6 +4899,43 @@ end:
 #undef CH
 }
 
+static void
+http_validate_len_and_encoding_test(void *arg)
+{
+	struct evhttp_request *req = evhttp_request_new(NULL, NULL);
+	struct evkeyvalq *in;
+
+	tt_assert(req);
+	in = evhttp_request_get_input_headers(req);
+
+	/* One Content-Length is fine. */
+	tt_int_op(evhttp_add_header(in, "Content-Length", "10"), ==, 0);
+	tt_int_op(evhttp_validate_len_and_encoding_(req), ==, 0);
+
+	/* Two of them are not: evhttp_get_body_length() frames the body with
+	 * the first value, so the bytes covered by the second one would be
+	 * parsed as a second, smuggled request. */
+	tt_int_op(evhttp_add_header(in, "Content-Length", "20"), ==, 0);
+	tt_int_op(evhttp_validate_len_and_encoding_(req), ==, -1);
+
+	evhttp_clear_headers(in);
+
+	/* Content-Length next to Transfer-Encoding is still refused. */
+	tt_int_op(evhttp_add_header(in, "Content-Length", "10"), ==, 0);
+	tt_int_op(evhttp_add_header(in, "Transfer-Encoding", "chunked"), ==, 0);
+	tt_int_op(evhttp_validate_len_and_encoding_(req), ==, -1);
+
+	evhttp_clear_headers(in);
+
+	/* Transfer-Encoding on its own is still accepted. */
+	tt_int_op(evhttp_add_header(in, "Transfer-Encoding", "chunked"), ==, 0);
+	tt_int_op(evhttp_validate_len_and_encoding_(req), ==, 0);
+
+end:
+	if (req)
+		evhttp_request_free(req);
+}
+
 
 static void
 http_request_bad(struct evhttp_request *req, void *arg)
@@ -6227,6 +6264,7 @@ struct testcase_t http_testcases[] = {
 	HTTP(multi_line_header),
 	HTTP(is_chunked),
 	HTTP(check_transfer_encoding),
+	HTTP(validate_len_and_encoding),
 	HTTP(negative_content_length),
 	HTTP(send_chunk),
 	HTTP(send_chunk_malformed),
