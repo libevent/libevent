@@ -273,6 +273,42 @@ regress_ipv6_parse_scope(void *ptr)
 #endif
 }
 
+/* evutil_inet_ntop() must report failure, the way inet_ntop() does, when the
+ * address does not fit in 'len' bytes together with its terminating NUL. */
+static void
+regress_ipv6_ntop_bufsize(void *ptr)
+{
+#ifdef AF_INET6
+	static const char *const addrs[] = {
+		"::1", "2001:db8::1", "::ffff:1.2.3.4", NULL
+	};
+	int i;
+
+	for (i = 0; addrs[i]; ++i) {
+		struct in6_addr in6;
+		char written[64];
+		size_t exact = strlen(addrs[i]);
+
+		tt_int_op(1, ==, evutil_inet_pton(AF_INET6, addrs[i], &in6));
+
+		/* Room for the address but not for the NUL. */
+		memset(written, 0, sizeof(written));
+		tt_ptr_op(NULL, ==,
+			evutil_inet_ntop(AF_INET6, &in6, written, exact));
+
+		/* Exactly enough room. */
+		memset(written, 0, sizeof(written));
+		tt_ptr_op(written, ==,
+			evutil_inet_ntop(AF_INET6, &in6, written, exact + 1));
+		tt_str_op(written, ==, addrs[i]);
+	}
+end:
+	;
+#else
+	TT_BLATHER(("Skipping IPv6 address formatting."));
+#endif
+}
+
 
 static struct sa_port_ent {
 	const char *parse;
@@ -1854,6 +1890,7 @@ struct testcase_t util_testcases[] = {
 	{ "ipv4_parse", regress_ipv4_parse, 0, NULL, NULL },
 	{ "ipv6_parse", regress_ipv6_parse, 0, NULL, NULL },
 	{ "ipv6_parse_scope", regress_ipv6_parse_scope, 0, NULL, NULL },
+	{ "ipv6_ntop_bufsize", regress_ipv6_ntop_bufsize, 0, NULL, NULL },
 	{ "sockaddr_port_parse", regress_sockaddr_port_parse, 0, NULL, NULL },
 	{ "sockaddr_port_format", regress_sockaddr_port_format, 0, NULL, NULL },
 	{ "sockaddr_predicates", test_evutil_sockaddr_predicates, 0,NULL,NULL },
