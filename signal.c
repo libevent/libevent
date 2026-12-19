@@ -54,6 +54,24 @@
 #ifdef EVENT__HAVE_FCNTL_H
 #include <fcntl.h>
 #endif
+#if defined(__ATOMIC_ACQUIRE) && defined(__ATOMIC_RELEASE) && \
+	((defined(_WIN32) && defined(__GCC_ATOMIC_POINTER_LOCK_FREE) && \
+	  __GCC_ATOMIC_POINTER_LOCK_FREE == 2) || \
+	 (!defined(_WIN32) && defined(__GCC_ATOMIC_INT_LOCK_FREE) && \
+	  __GCC_ATOMIC_INT_LOCK_FREE == 2))
+#define EVSIG_USE_GCC_ATOMICS 1
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && \
+	!defined(__STDC_NO_ATOMICS__) && defined(__has_include)
+#if __has_include(<stdatomic.h>)
+#include <stdatomic.h>
+#if (defined(_WIN32) && defined(ATOMIC_POINTER_LOCK_FREE) && \
+	 ATOMIC_POINTER_LOCK_FREE == 2) || \
+	(!defined(_WIN32) && defined(ATOMIC_INT_LOCK_FREE) && \
+	 ATOMIC_INT_LOCK_FREE == 2)
+#define EVSIG_USE_C11_ATOMICS 1
+#endif
+#endif
+#endif
 
 #include "event2/event.h"
 #include "event2/event_struct.h"
@@ -63,6 +81,41 @@
 #include "log-internal.h"
 #include "evmap-internal.h"
 #include "evthread-internal.h"
+
+/*
+ * Lock-free atomic accessors for evsig_base_fd, which evsig_handler() reads
+ * without holding EVSIGBASE_LOCK(). Release/acquire ordering establishes a
+ * happens-before edge from socketpair()/evsig_add()/evsig_set_base_() to
+ * write()/send() in evsig_handler() (needed for TSan FD lifecycle tracking on
+ * pre-existing threads) and avoids non-lock-free libatomic fallbacks inside a
+ * signal handler.
+ */
+#ifdef EVSIG_USE_GCC_ATOMICS
+typedef evutil_socket_t evsig_atomic_fd_t;
+#define EVSIG_FD_INIT (-1)
+#define EVSIG_FD_LOAD(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define EVSIG_FD_STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#elif defined(EVSIG_USE_C11_ATOMICS)
+typedef _Atomic(evutil_socket_t) evsig_atomic_fd_t;
+#define EVSIG_FD_INIT (-1)
+#define EVSIG_FD_LOAD(p) atomic_load_explicit((p), memory_order_acquire)
+#define EVSIG_FD_STORE(p, v) \
+	atomic_store_explicit((p), (v), memory_order_release)
+#elif defined(_MSC_VER)
+typedef PVOID volatile evsig_atomic_fd_t;
+#define EVSIG_FD_INIT ((PVOID)(evutil_socket_t)-1)
+#define EVSIG_FD_LOAD(p) \
+	((evutil_socket_t)InterlockedCompareExchangePointer((p), NULL, NULL))
+#define EVSIG_FD_STORE(p, v) \
+	((void)InterlockedExchangePointer((p), (PVOID)(evutil_socket_t)(v)))
+#endif
+
+#ifndef EVSIG_FD_LOAD
+typedef volatile evutil_socket_t evsig_atomic_fd_t;
+#define EVSIG_FD_INIT (-1)
+#define EVSIG_FD_LOAD(p) (*(p))
+#define EVSIG_FD_STORE(p, v) ((void)(*(p) = (v)))
+#endif
 
 /*
   signal.c
@@ -111,7 +164,12 @@ static void *evsig_base_lock = NULL;
 static struct event_base *evsig_base = NULL;
 /* A copy of evsig_base->sigev_n_signals_added. */
 static int evsig_base_n_signals_added = 0;
-static evutil_socket_t evsig_base_fd = -1;
+/*
+ * Accessed locklessly from evsig_handler(); all writes happen under
+ * EVSIGBASE_LOCK(). Using a single atomic descriptor avoids both data races
+ * and any torn-read window between evsig_base and evsig_base_fd.
+ */
+static evsig_atomic_fd_t evsig_base_fd = EVSIG_FD_INIT;
 
 static void __cdecl evsig_handler(int sig);
 
@@ -124,7 +182,7 @@ evsig_set_base_(struct event_base *base)
 	EVSIGBASE_LOCK();
 	evsig_base = base;
 	evsig_base_n_signals_added = base->sig.ev_n_signals_added;
-	evsig_base_fd = base->sig.ev_signal_pair[1];
+	EVSIG_FD_STORE(&evsig_base_fd, base->sig.ev_signal_pair[1]);
 	EVSIGBASE_UNLOCK();
 }
 
@@ -306,7 +364,7 @@ evsig_add(struct event_base *base, evutil_socket_t evsignal, short old, short ev
 	}
 	evsig_base = base;
 	evsig_base_n_signals_added = ++sig->ev_n_signals_added;
-	evsig_base_fd = base->sig.ev_signal_pair[1];
+	EVSIG_FD_STORE(&evsig_base_fd, base->sig.ev_signal_pair[1]);
 	EVSIGBASE_UNLOCK();
 
 	event_debug(("%s: %d: changing signal handler", __func__, (int)evsignal));
@@ -392,8 +450,10 @@ evsig_handler(int sig)
 	int socket_errno = EVUTIL_SOCKET_ERROR();
 #endif
 	ev_uint8_t msg;
+	evutil_socket_t fd;
 
-	if (evsig_base == NULL) {
+	fd = EVSIG_FD_LOAD(&evsig_base_fd);
+	if (fd == -1) {
 		event_warnx(
 			"%s: received signal %d, but have no base configured",
 			__func__, sig);
@@ -407,7 +467,7 @@ evsig_handler(int sig)
 	/* Wake up our notification mechanism */
 	msg = sig;
 #ifdef _WIN32
-	send(evsig_base_fd, (char*)&msg, 1, 0);
+	send(fd, (char*)&msg, 1, 0);
 #else
 	for (;;) {
 		/*
@@ -422,7 +482,7 @@ evsig_handler(int sig)
 		 * errno has no further effect.
 		 */
 		errno = EAGAIN;
-		if (0 >= write(evsig_base_fd, &msg, 1)) {
+		if (0 >= write(fd, &msg, 1)) {
 			if (errno == EINTR)
 				continue;
 			event_warnx("%s: write: %s", __func__, strerror(errno));
@@ -456,7 +516,7 @@ evsig_dealloc_(struct event_base *base)
 	if (base == evsig_base) {
 		evsig_base = NULL;
 		evsig_base_n_signals_added = 0;
-		evsig_base_fd = -1;
+		EVSIG_FD_STORE(&evsig_base_fd, -1);
 	}
 	EVSIGBASE_UNLOCK();
 

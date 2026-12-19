@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #ifdef EVENT__HAVE_UNISTD_H
 #include <unistd.h>
 #endif
@@ -590,6 +591,99 @@ thread_debug_mode_too_late_race(void *arg)
 		THREAD_JOIN(threads[i]);
 }
 
+#ifndef _WIN32
+struct signal_race_state {
+	void *lock;
+	void *cond;
+	int started;
+	int stop;
+};
+
+static void
+signal_race_cb(evutil_socket_t fd, short what, void *arg)
+{
+	(void)fd;
+	(void)what;
+	(void)arg;
+}
+
+static THREAD_FN
+signal_raise_thread(void *arg)
+{
+	struct signal_race_state *st = arg;
+	int done = 0;
+
+	EVLOCK_LOCK(st->lock, 0);
+	st->started = 1;
+	EVTHREAD_COND_SIGNAL(st->cond);
+	EVLOCK_UNLOCK(st->lock, 0);
+
+	while (!done) {
+		raise(SIGUSR1);
+		EVLOCK_LOCK(st->lock, 0);
+		done = st->stop;
+		EVLOCK_UNLOCK(st->lock, 0);
+	}
+
+	THREAD_RETURN();
+}
+
+static void
+thread_signal_race(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct event_base *base = data->base;
+	struct signal_race_state st;
+	struct event sig1, sig2;
+	THREAD_T thread;
+	int thread_started = 0;
+	int sig1_added = 0;
+	int i;
+
+	memset(&st, 0, sizeof(st));
+	EVTHREAD_ALLOC_LOCK(st.lock, 0);
+	EVTHREAD_ALLOC_COND(st.cond);
+	tt_assert(st.lock);
+	tt_assert(st.cond);
+
+	evsignal_assign(&sig1, base, SIGUSR1, signal_race_cb, NULL);
+	evsignal_assign(&sig2, base, SIGUSR2, signal_race_cb, NULL);
+
+	tt_int_op(evsignal_add(&sig1, NULL), ==, 0);
+	sig1_added = 1;
+
+	THREAD_START(thread, signal_raise_thread, &st);
+	thread_started = 1;
+
+	EVLOCK_LOCK(st.lock, 0);
+	while (!st.started)
+		EVTHREAD_COND_WAIT(st.cond, st.lock);
+	EVLOCK_UNLOCK(st.lock, 0);
+
+	for (i = 0; i < 200; ++i) {
+		tt_int_op(evsignal_add(&sig2, NULL), ==, 0);
+		tt_int_op(event_base_loop(base, EVLOOP_NONBLOCK), >=, 0);
+		tt_int_op(evsignal_del(&sig2), ==, 0);
+	}
+
+end:
+	if (thread_started) {
+		EVLOCK_LOCK(st.lock, 0);
+		st.stop = 1;
+		EVLOCK_UNLOCK(st.lock, 0);
+		THREAD_JOIN(thread);
+	}
+	if (sig1_added) {
+		evsignal_del(&sig2);
+		evsignal_del(&sig1);
+	}
+	if (st.cond)
+		EVTHREAD_FREE_COND(st.cond);
+	if (st.lock)
+		EVTHREAD_FREE_LOCK(st.lock, 0);
+}
+#endif
+
 #define TEST(name, f)							\
 	{ #name, thread_##name, TT_FORK|TT_NEED_THREADS|TT_NEED_BASE|(f),	\
 	  &basic_setup, NULL }
@@ -616,6 +710,9 @@ struct testcase_t thread_testcases[] = {
 #endif
 	{ "debug_mode_too_late_race", thread_debug_mode_too_late_race,
 	  TT_FORK|TT_NEED_THREADS, &basic_setup, NULL },
+#ifndef _WIN32
+	TEST(signal_race, 0),
+#endif
 	END_OF_TESTCASES
 };
 
