@@ -166,8 +166,6 @@ fake_getnameinfo(const struct sockaddr *sa, size_t salen, char *host,
 
 #endif
 
-static int evhttp_validate_len_and_encoding_(struct evhttp_request *req);
-
 #define REQ_VERSION_BEFORE(req, major_v, minor_v)			\
 	((req)->major < (major_v) ||					\
 	    ((req)->major == (major_v) && (req)->minor < (minor_v)))
@@ -2431,23 +2429,26 @@ evhttp_check_transfer_encoding_(const char *value)
  *
  * Used to prevent request smuggling.
  */
-static int
+int
 evhttp_validate_len_and_encoding_(struct evhttp_request *req)
 {
 	struct evkeyvalq *headers = req->input_headers;
 	struct evkeyval *h = NULL;
+	const char *content_length;
 	int is_chunked = 0;
 	int dup_cl = 0;
 
-	if (evhttp_find_header(headers, "Transfer-Encoding") != NULL &&
-	    evhttp_find_unique_header(headers, "Content-Length", &dup_cl) != NULL) {
-		/* Both TE and CL were present: Not allowed. */
-		return -1;
-	}
+	content_length = evhttp_find_unique_header(headers, "Content-Length",
+	    &dup_cl);
 	if (dup_cl) {
 		/* CL was present twice: Not allowed.
 		 * (Technically we can permit this if the values are the same,
 		 * but we don't.) */
+		return -1;
+	}
+	if (content_length != NULL &&
+	    evhttp_find_header(headers, "Transfer-Encoding") != NULL) {
+		/* Both TE and CL were present: Not allowed. */
 		return -1;
 	}
 

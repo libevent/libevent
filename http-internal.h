@@ -227,6 +227,8 @@ int evhttp_str_is_chunked_(const char *value, const char *eos);
 EVENT2_EXPORT_SYMBOL
 enum evhttp_transfer_encoding_header_status
 evhttp_check_transfer_encoding_(const char *value);
+EVENT2_EXPORT_SYMBOL
+int evhttp_validate_len_and_encoding_(struct evhttp_request *req);
 
 enum message_read_status;
 
