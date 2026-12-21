@@ -246,8 +246,13 @@ poll_add(struct event_base *base, int fd, short old, short events, void *idx_)
 
 		if (pop->event_count < 32)
 			tmp_event_count = 32;
+		else if (pop->event_count > INT_MAX / 2)
+			return (-1);
 		else
 			tmp_event_count = pop->event_count * 2;
+
+		if (tmp_event_count > INT_MAX / (int)sizeof(struct pollfd))
+			return (-1);
 
 		/* We need more file descriptors */
 		tmp_event_set = mm_realloc(pop->event_set,

@@ -813,8 +813,13 @@ event_changelist_grow(struct event_changelist *changelist)
 	struct event_change *new_changes;
 	if (changelist->changes_size < 64)
 		new_size = 64;
+	else if (changelist->changes_size > INT_MAX / 2)
+		return (-1);
 	else
 		new_size = changelist->changes_size * 2;
+
+	if (new_size > INT_MAX / (int)sizeof(struct event_change))
+		return (-1);
 
 	new_changes = mm_realloc(changelist->changes,
 	    new_size * sizeof(struct event_change));
