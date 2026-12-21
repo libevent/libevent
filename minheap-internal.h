@@ -135,7 +135,10 @@ int min_heap_reserve_(min_heap_t* s, size_t n)
 	if (s->a < n)
 	{
 		struct event** p;
-		size_t a = s->a ? s->a * 2 : 8;
+		size_t a;
+		if (n > EV_SIZE_MAX / sizeof(*p))
+			return -1;
+		a = s->a ? (s->a > EV_SIZE_MAX / 2 ? n : s->a * 2) : 8;
 		if (a < n)
 			a = n;
 		if (!(p = (struct event**)mm_realloc(s->p, a * sizeof *p)))
