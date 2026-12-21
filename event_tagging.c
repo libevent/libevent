@@ -320,25 +320,29 @@ evtag_marshal_timeval(struct evbuffer *evbuf, ev_uint32_t tag, struct timeval *t
 #define DECODE_INT_INTERNAL(number, maxnibbles, pnumber, evbuf, offset) \
 do {									\
 	ev_uint8_t *data;						\
-	ev_ssize_t len = evbuffer_get_length(evbuf) - offset;		\
+	size_t buflen = evbuffer_get_length(evbuf);			\
+	size_t len;							\
 	int nibbles = 0;						\
 									\
-	if (len <= 0)							\
+	if (offset < 0 || buflen <= (size_t)offset)			\
 		return (-1);						\
+	len = buflen - (size_t)offset;					\
 									\
 	/* XXX(niels): faster? */					\
-	data = evbuffer_pullup(evbuf, offset + 1) + offset;		\
+	data = evbuffer_pullup(evbuf, (ev_ssize_t)offset + 1);		\
 	if (!data)							\
 		return (-1);						\
+	data += offset;							\
 									\
 	nibbles = ((data[0] & 0xf0) >> 4) + 1;				\
-	if (nibbles > maxnibbles || (nibbles >> 1) + 1 > len)		\
+	if (nibbles > maxnibbles || (size_t)((nibbles >> 1) + 1) > len)	\
 		return (-1);						\
-	len = (nibbles >> 1) + 1;					\
+	len = (size_t)((nibbles >> 1) + 1);				\
 									\
-	data = evbuffer_pullup(evbuf, offset + len) + offset;		\
+	data = evbuffer_pullup(evbuf, (ev_ssize_t)offset + (ev_ssize_t)len); \
 	if (!data)							\
 		return (-1);						\
+	data += offset;							\
 									\
 	while (nibbles > 0) {						\
 		number <<= 4;						\
@@ -407,16 +411,20 @@ int
 evtag_peek_length(struct evbuffer *evbuf, ev_uint32_t *plength)
 {
 	int res, len;
+	ev_uint32_t payload_len;
 
 	len = decode_tag_internal(NULL, evbuf, 0 /* dodrain */);
 	if (len == -1)
 		return (-1);
 
-	res = decode_int_internal(plength, evbuf, len);
+	res = decode_int_internal(&payload_len, evbuf, len);
 	if (res == -1)
 		return (-1);
 
-	*plength += res + len;
+	if (payload_len > EV_UINT32_MAX - (ev_uint32_t)(res + len))
+		return (-1);
+
+	*plength = payload_len + (ev_uint32_t)(res + len);
 
 	return (0);
 }
@@ -476,10 +484,14 @@ evtag_unmarshal(struct evbuffer *src, ev_uint32_t *ptag, struct evbuffer *dst)
 	if ((len = evtag_unmarshal_header(src, ptag)) == -1)
 		return (-1);
 
-	if (evbuffer_add(dst, evbuffer_pullup(src, len), len) == -1)
-		return (-1);
-
-	evbuffer_drain(src, len);
+	if (len > 0) {
+		unsigned char *data = evbuffer_pullup(src, len);
+		if (data == NULL)
+			return (-1);
+		if (evbuffer_add(dst, data, len) == -1)
+			return (-1);
+		evbuffer_drain(src, len);
+	}
 
 	return (len);
 }
@@ -570,7 +582,7 @@ evtag_unmarshal_string(struct evbuffer *evbuf, ev_uint32_t need_tag,
 	    tag != need_tag)
 		return (-1);
 
-	*pstring = mm_malloc(tag_len + 1);
+	*pstring = mm_malloc((size_t)tag_len + 1);
 	if (*pstring == NULL) {
 		event_warn("%s: malloc", __func__);
 		return -1;

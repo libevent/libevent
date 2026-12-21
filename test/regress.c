@@ -2735,6 +2735,30 @@ evtag_test_peek(void *ptr)
 	tt_int_op(u32, ==, 1+1+11);
 	tt_int_op(evtag_payload_length(tmp, &u32), ==, 0);
 	tt_int_op(u32, ==, 11);
+	tt_int_op(evtag_consume(tmp), ==, 0);
+
+	/* Exact UINT32_MAX total length (1-byte tag + 5-byte len + payload) */
+	evtag_encode_tag(tmp, 40);
+	evtag_encode_int(tmp, EV_UINT32_MAX - 6);
+	tt_int_op(evtag_peek_length(tmp, &u32), ==, 0);
+	tt_uint_op(u32, ==, EV_UINT32_MAX);
+	evbuffer_drain(tmp, evbuffer_get_length(tmp));
+
+	/* Overflowing total length must be rejected */
+	evtag_encode_tag(tmp, 40);
+	evtag_encode_int(tmp, EV_UINT32_MAX - 5);
+	tt_int_op(evtag_payload_length(tmp, &u32), ==, 0);
+	tt_uint_op(u32, ==, EV_UINT32_MAX - 5);
+	u32 = 12345;
+	tt_int_op(evtag_peek_length(tmp, &u32), ==, -1);
+	tt_uint_op(u32, ==, 12345);
+	evbuffer_drain(tmp, evbuffer_get_length(tmp));
+
+	/* Truncated length after tag must fail cleanly */
+	evtag_encode_tag(tmp, 40);
+	tt_int_op(evtag_peek_length(tmp, &u32), ==, -1);
+	evbuffer_add(tmp, "\x70", 1);
+	tt_int_op(evtag_peek_length(tmp, &u32), ==, -1);
 
 end:
 	evbuffer_free(tmp);
