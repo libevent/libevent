@@ -2535,12 +2535,6 @@ evhttp_method_may_have_body_(struct evhttp_connection *evcon, enum evhttp_cmd_ty
 static void
 evhttp_get_body(struct evhttp_connection *evcon, struct evhttp_request *req)
 {
-	/* If this is a request without a body, then we are done */
-	if (req->kind == EVHTTP_REQUEST &&
-	    !evhttp_method_may_have_body_(evcon, req->type)) {
-		evhttp_connection_done(evcon);
-		return;
-	}
 	evcon->state = EVCON_READING_BODY;
 
 	if (req->chunked) {
@@ -2556,6 +2550,17 @@ evhttp_get_body(struct evhttp_connection *evcon, struct evhttp_request *req)
 			evhttp_connection_done(evcon);
 			return;
 		}
+	}
+
+	/* RFC 9112 section 6 frames a request body from Content-Length and
+	 * Transfer-Encoding alone, with no exception for the method, so a
+	 * method that must not carry one still has a body here once it has
+	 * declared it.  Finishing the request instead would leave that body
+	 * to be read as the next request on this connection. */
+	if (req->kind == EVHTTP_REQUEST &&
+	    !evhttp_method_may_have_body_(evcon, req->type)) {
+		evhttp_connection_fail_(evcon, EVREQ_HTTP_INVALID_HEADER);
+		return;
 	}
 
 	/* Should we send a 100 Continue status line? */

@@ -5596,6 +5596,83 @@ http_request_extra_body_test(void *arg)
 		evbuffer_free(body);
 }
 
+static int http_head_with_body_dispatched;
+
+static void
+http_head_with_body_cb(struct evhttp_request *req, void *arg)
+{
+	++http_head_with_body_dispatched;
+	evhttp_send_reply(req, HTTP_OK, "OK", NULL);
+}
+
+static void
+http_head_with_body_readcb(struct bufferevent *bev, void *arg)
+{
+	struct evbuffer *input = bufferevent_get_input(bev);
+
+	/* The status line is complete as soon as we have a CRLF. */
+	if (!evbuffer_contains(input, "\r\n"))
+		return;
+
+	test_ok = evbuffer_contains(input, "HTTP/1.1 400 ") ? 1 : -1;
+	bufferevent_disable(bev, EV_READ);
+	event_base_loopexit(arg, NULL);
+}
+
+static void
+http_head_with_body_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct bufferevent *bev = NULL;
+	evutil_socket_t fd = EVUTIL_INVALID_SOCKET;
+	ev_uint16_t port = 0;
+	struct evhttp *http = http_setup_gencb(&port, data->base, 0,
+		http_head_with_body_cb, NULL);
+	const char *http_request;
+
+	exit_base = data->base;
+	test_ok = 0;
+	http_head_with_body_dispatched = 0;
+
+	tt_ptr_op(http, !=, NULL);
+
+	fd = http_connect("127.0.0.1", port);
+	tt_assert(fd != EVUTIL_INVALID_SOCKET);
+
+	bev = bufferevent_socket_new(data->base, fd, 0);
+	tt_ptr_op(bev, !=, NULL);
+	bufferevent_setcb(bev, http_head_with_body_readcb, http_writecb,
+	    http_errorcb, data->base);
+	bufferevent_enable(bev, EV_READ|EV_WRITE);
+
+	/* The body that a HEAD must not carry is itself a request; a peer
+	 * that frames it per RFC 9112 section 6 sends all of this as one
+	 * request. */
+	http_request =
+	    "HEAD /visible HTTP/1.1\r\n"
+	    "Host: somehost\r\n"
+	    "Content-Length: 42\r\n"
+	    "\r\n"
+	    "GET /smuggled HTTP/1.1\r\n"
+	    "Host: somehost\r\n"
+	    "\r\n";
+
+	bufferevent_write(bev, http_request, strlen(http_request));
+
+	event_base_dispatch(data->base);
+
+	tt_int_op(test_ok, ==, 1);
+	tt_int_op(http_head_with_body_dispatched, ==, 0);
+
+ end:
+	if (bev)
+		bufferevent_free(bev);
+	if (fd != EVUTIL_INVALID_SOCKET)
+		evutil_closesocket(fd);
+	if (http)
+		evhttp_free(http);
+}
+
 struct http_newreqcb_test_state
 {
 	int connections_started;
@@ -6258,6 +6335,7 @@ struct testcase_t http_testcases[] = {
 	HTTP(error_callback),
 
 	HTTP(request_extra_body),
+	HTTP(head_with_body),
 
 	HTTP(newreqcb),
 	HTTP_OPT(max_connections, SKIP_UNDER_WINDOWS),
