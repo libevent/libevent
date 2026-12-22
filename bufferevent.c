@@ -342,17 +342,17 @@ bufferevent_init_common_(struct bufferevent_private *bufev_private,
 	 */
 	bufev->enabled = EV_WRITE;
 
+	if ((options & (BEV_OPT_DEFER_CALLBACKS|BEV_OPT_UNLOCK_CALLBACKS))
+	    == BEV_OPT_UNLOCK_CALLBACKS) {
+		event_warnx("UNLOCK_CALLBACKS requires DEFER_CALLBACKS");
+		goto err;
+	}
 #ifndef EVENT__DISABLE_THREAD_SUPPORT
 	if (options & BEV_OPT_THREADSAFE) {
 		if (bufferevent_enable_locking_(bufev, NULL) < 0)
 			goto err;
 	}
 #endif
-	if ((options & (BEV_OPT_DEFER_CALLBACKS|BEV_OPT_UNLOCK_CALLBACKS))
-	    == BEV_OPT_UNLOCK_CALLBACKS) {
-		event_warnx("UNLOCK_CALLBACKS requires DEFER_CALLBACKS");
-		goto err;
-	}
 	if (options & BEV_OPT_UNLOCK_CALLBACKS)
 		event_deferred_cb_init_(
 		    &bufev_private->deferred,
@@ -382,6 +382,14 @@ err:
 		evbuffer_free(bufev->output);
 		bufev->output = NULL;
 	}
+#ifndef EVENT__DISABLE_THREAD_SUPPORT
+	if (bufev_private->own_lock) {
+		EVTHREAD_FREE_LOCK(bufev_private->lock,
+		    EVTHREAD_LOCKTYPE_RECURSIVE);
+		bufev_private->lock = NULL;
+		bufev_private->own_lock = 0;
+	}
+#endif
 	return -1;
 }
 

@@ -1445,6 +1445,21 @@ end:;
 	bufferevent_free(bev);
 }
 
+static void
+test_bufferevent_unlock_callbacks_no_defer(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct bufferevent *bev;
+
+	bev = bufferevent_socket_new(data->base, -1,
+	    BEV_OPT_THREADSAFE | BEV_OPT_UNLOCK_CALLBACKS);
+	tt_ptr_op(bev, ==, NULL);
+
+end:
+	if (bev)
+		bufferevent_free(bev);
+}
+
 struct testcase_t bufferevent_testcases[] = {
 
 	LEGACY(bufferevent, TT_ISOLATED),
@@ -1526,6 +1541,9 @@ struct testcase_t bufferevent_testcases[] = {
 
 	LEGACY(bufferevent_ratelimit_div_by_zero, TT_ISOLATED),
 	LEGACY(bufferevent_ratelimit_overflow, TT_ISOLATED),
+	{ "bufferevent_unlock_callbacks_no_defer",
+	  test_bufferevent_unlock_callbacks_no_defer,
+	  TT_FORK|TT_NEED_BASE|TT_NEED_THREADS|TT_NO_LOGS, &basic_setup, NULL },
 
 	END_OF_TESTCASES,
 };

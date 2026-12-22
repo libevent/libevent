@@ -3040,8 +3040,10 @@ evhttp_connection_connect_(struct evhttp_connection *evcon)
 			return (-1);
 		}
 
-		if (bufferevent_replacefd(evcon->bufev, fd))
+		if (bufferevent_replacefd(evcon->bufev, fd)) {
+			evutil_closesocket(fd);
 			return (-1);
+		}
 	}
 
 	/* Set up a callback for successful connection setup */
@@ -4054,6 +4056,33 @@ evhttp_bind_socket(struct evhttp *http, const char *address, ev_uint16_t port)
 	return (0);
 }
 
+static struct evhttp_bound_socket *
+evhttp_accept_socket_with_handle_(struct evhttp *http, evutil_socket_t fd,
+    int close_on_err)
+{
+	struct evhttp_bound_socket *bound;
+	struct evconnlistener *listener;
+	const int flags =
+	    LEV_OPT_REUSEABLE|LEV_OPT_CLOSE_ON_EXEC|LEV_OPT_CLOSE_ON_FREE;
+
+	listener = evconnlistener_new(http->base, NULL, NULL,
+	    flags,
+	    0, /* Backlog is '0' because we already said 'listen' */
+	    fd);
+	if (!listener) {
+		if (close_on_err)
+			evutil_closesocket(fd);
+		return (NULL);
+	}
+
+	bound = evhttp_bind_listener(http, listener);
+	if (!bound) {
+		evconnlistener_free(listener);
+		return (NULL);
+	}
+	return (bound);
+}
+
 struct evhttp_bound_socket *
 evhttp_bind_socket_with_handle(struct evhttp *http, const char *address, ev_uint16_t port)
 {
@@ -4072,7 +4101,7 @@ evhttp_bind_socket_with_handle(struct evhttp *http, const char *address, ev_uint
 		return (NULL);
 	}
 
-	bound = evhttp_accept_socket_with_handle(http, fd);
+	bound = evhttp_accept_socket_with_handle_(http, fd, 1);
 
 	if (bound != NULL) {
 		event_debug(("Bound to port %d - Awaiting connections ... ",
@@ -4107,24 +4136,7 @@ evhttp_foreach_bound_socket(struct evhttp *http,
 struct evhttp_bound_socket *
 evhttp_accept_socket_with_handle(struct evhttp *http, evutil_socket_t fd)
 {
-	struct evhttp_bound_socket *bound;
-	struct evconnlistener *listener;
-	const int flags =
-	    LEV_OPT_REUSEABLE|LEV_OPT_CLOSE_ON_EXEC|LEV_OPT_CLOSE_ON_FREE;
-
-	listener = evconnlistener_new(http->base, NULL, NULL,
-	    flags,
-	    0, /* Backlog is '0' because we already said 'listen' */
-	    fd);
-	if (!listener)
-		return (NULL);
-
-	bound = evhttp_bind_listener(http, listener);
-	if (!bound) {
-		evconnlistener_free(listener);
-		return (NULL);
-	}
-	return (bound);
+	return evhttp_accept_socket_with_handle_(http, fd, 0);
 }
 
 struct evhttp_bound_socket *
