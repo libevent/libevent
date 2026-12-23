@@ -80,6 +80,7 @@
 #include "evthread-internal.h"
 #include "evdns-internal.h"
 #include "regress.h"
+#include "mm-internal.h"
 #include "regress_testutils.h"
 #include "regress_thread.h"
 
@@ -3394,6 +3395,167 @@ end:
 	{ #name, run_legacy_test_fn, flags|TT_LEGACY, &legacy_setup,   \
 		    dns_##name }
 
+
+#ifdef EVENT_SET_MEM_FUNCTIONS_IMPLEMENTED
+static int cache_oom_fail_after = -1;
+
+static void *
+cache_oom_malloc(size_t sz)
+{
+	if (cache_oom_fail_after == 0) {
+		cache_oom_fail_after = -1;
+		return NULL;
+	}
+	if (cache_oom_fail_after > 0)
+		--cache_oom_fail_after;
+	return malloc(sz);
+}
+
+static void *
+cache_oom_realloc(void *p, size_t sz)
+{
+	return realloc(p, sz);
+}
+
+static void
+cache_oom_free(void *p)
+{
+	free(p);
+}
+
+#ifndef EVENT__DISABLE_THREAD_SUPPORT
+static int cache_oom_lock_depth = 0;
+static int cache_oom_dummy_lock = 0;
+
+static void *
+cache_oom_lock_alloc(unsigned locktype)
+{
+	(void)locktype;
+	return &cache_oom_dummy_lock;
+}
+
+static void
+cache_oom_lock_free(void *lock, unsigned locktype)
+{
+	(void)lock;
+	(void)locktype;
+}
+
+static int
+cache_oom_lock_acquire(unsigned mode, void *lock)
+{
+	(void)mode;
+	(void)lock;
+	++cache_oom_lock_depth;
+	return 0;
+}
+
+static int
+cache_oom_lock_release(unsigned mode, void *lock)
+{
+	(void)mode;
+	(void)lock;
+	--cache_oom_lock_depth;
+	return 0;
+}
+#endif
+
+static void
+dns_cache_lookup_oom_impl(int fail_canonname)
+{
+	struct event_base *base = NULL;
+	struct evdns_base *dns = NULL;
+	struct evutil_addrinfo hints, *entry = NULL, *res = NULL;
+	struct sockaddr_in sin;
+#ifndef EVENT__DISABLE_THREAD_SUPPORT
+	struct evthread_lock_callbacks cbs = {
+		EVTHREAD_LOCK_API_VERSION,
+		EVTHREAD_LOCKTYPE_RECURSIVE,
+		cache_oom_lock_alloc,
+		cache_oom_lock_free,
+		cache_oom_lock_acquire,
+		cache_oom_lock_release
+	};
+	cache_oom_lock_depth = 0;
+	evthread_set_lock_callbacks(&cbs);
+#endif
+
+	event_set_mem_functions(cache_oom_malloc, cache_oom_realloc, cache_oom_free);
+
+	base = event_base_new();
+	tt_assert(base);
+	dns = evdns_base_new(base, 0);
+	tt_assert(dns);
+
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_protocol = IPPROTO_TCP;
+	hints.ai_flags = EVUTIL_AI_CANONNAME;
+
+	memset(&sin, 0, sizeof(sin));
+	sin.sin_family = AF_INET;
+	sin.sin_addr.s_addr = htonl(0x7f000001);
+	entry = evutil_new_addrinfo_((struct sockaddr *)&sin, sizeof(sin), &hints);
+	tt_assert(entry);
+	entry->ai_canonname = mm_strdup("canon.example.com");
+	tt_assert(entry->ai_canonname);
+
+	evdns_cache_write(dns, (char *)"cached.example.com", entry, 60);
+	evutil_freeaddrinfo(entry);
+	entry = NULL;
+
+	if (!fail_canonname) {
+		/* Fail evutil_new_addrinfo_(): must unlock dns_base before returning */
+		cache_oom_fail_after = 0;
+		tt_int_op(evdns_cache_lookup(dns, "cached.example.com", &hints, 80, &res), ==, -1);
+		tt_assert(res == NULL);
+#ifndef EVENT__DISABLE_THREAD_SUPPORT
+		tt_int_op(cache_oom_lock_depth, ==, 0);
+#endif
+	} else {
+		/* Fail mm_strdup(e->ai_canonname): must free ai_new, unlock, and return -1 */
+		cache_oom_fail_after = 1;
+		tt_int_op(evdns_cache_lookup(dns, "cached.example.com", &hints, 80, &res), ==, -1);
+		tt_assert(res == NULL);
+#ifndef EVENT__DISABLE_THREAD_SUPPORT
+		tt_int_op(cache_oom_lock_depth, ==, 0);
+#endif
+	}
+
+	/* Subsequent normal lookup succeeds and debug-lock free verifies count == 0 */
+	cache_oom_fail_after = -1;
+	tt_int_op(evdns_cache_lookup(dns, "cached.example.com", &hints, 80, &res), ==, 0);
+	tt_assert(res != NULL);
+	tt_str_op(res->ai_canonname, ==, "canon.example.com");
+
+end:
+	cache_oom_fail_after = -1;
+	if (entry)
+		evutil_freeaddrinfo(entry);
+	if (res)
+		evutil_freeaddrinfo(res);
+	if (dns)
+		evdns_base_free(dns, 0);
+	if (base)
+		event_base_free(base);
+}
+
+static void
+dns_cache_lookup_oom_unlock_test(void *arg)
+{
+	(void)arg;
+	dns_cache_lookup_oom_impl(0);
+}
+
+static void
+dns_cache_lookup_oom_canonname_test(void *arg)
+{
+	(void)arg;
+	dns_cache_lookup_oom_impl(1);
+}
+#endif
+
 struct testcase_t dns_testcases[] = {
 	DNS_LEGACY(server, TT_FORK|TT_NEED_BASE),
 	DNS_LEGACY(gethostbyname, TT_FORK|TT_NEED_BASE|TT_NEED_DNS|TT_OFF_BY_DEFAULT),
@@ -3496,6 +3658,12 @@ struct testcase_t dns_testcases[] = {
 	  TT_FORK|TT_NEED_BASE|TT_NO_LOGS, &basic_setup, NULL },
 	{ "edns", test_edns,
 	  TT_FORK|TT_NEED_BASE, &basic_setup, NULL },
+#ifdef EVENT_SET_MEM_FUNCTIONS_IMPLEMENTED
+	{ "cache_lookup_oom_unlock", dns_cache_lookup_oom_unlock_test,
+	  TT_FORK|TT_NO_LOGS, NULL, NULL },
+	{ "cache_lookup_oom_canonname", dns_cache_lookup_oom_canonname_test,
+	  TT_FORK|TT_NO_LOGS, NULL, NULL },
+#endif
 
 	END_OF_TESTCASES
 };
