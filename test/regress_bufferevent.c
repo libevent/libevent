@@ -1345,6 +1345,136 @@ end:
 	return BEV_OK;
 }
 
+#ifndef EVENT__DISABLE_MM_REPLACEMENT
+static int sock_oom_fail_after = -1;
+
+static void *
+sock_oom_malloc(size_t sz)
+{
+	if (sock_oom_fail_after >= 0) {
+		if (sock_oom_fail_after == 0)
+			return NULL;
+		sock_oom_fail_after--;
+	}
+	return malloc(sz);
+}
+
+static void *
+sock_oom_realloc(void *p, size_t sz)
+{
+	if (sock_oom_fail_after >= 0) {
+		if (sock_oom_fail_after == 0)
+			return NULL;
+		sock_oom_fail_after--;
+	}
+	return realloc(p, sz);
+}
+
+static void
+sock_oom_free(void *p)
+{
+	free(p);
+}
+#endif
+
+static void
+test_bufferevent_socket_new_oom(void *arg)
+{
+#ifdef EVENT__DISABLE_MM_REPLACEMENT
+	(void)arg;
+	tt_skip();
+#else
+	struct event_base *base = NULL;
+	struct bufferevent *bev = NULL;
+	evutil_socket_t sp[2] = { -1, -1 };
+	int close_on_free;
+
+	(void)arg;
+	if (getenv("EVENT_DEBUG_MODE"))
+		tt_skip();
+
+	event_set_mem_functions(sock_oom_malloc, sock_oom_realloc, sock_oom_free);
+	base = event_base_new();
+	tt_assert(base);
+
+	for (close_on_free = 0; close_on_free <= 1; close_on_free++) {
+		int opts = close_on_free ? BEV_OPT_CLOSE_ON_FREE : 0;
+		int n;
+
+		tt_int_op(evutil_socketpair(AF_UNIX, SOCK_STREAM, 0, sp), ==, 0);
+		tt_int_op(evutil_make_socket_nonblocking(sp[0]), ==, 0);
+		tt_int_op(evutil_make_socket_nonblocking(sp[1]), ==, 0);
+
+		for (n = 0; n < 32; n++) {
+			fd_set rfds;
+			struct timeval tv;
+			char ch = 0;
+
+			sock_oom_fail_after = n;
+			bev = bufferevent_socket_new(base, sp[0], opts);
+			sock_oom_fail_after = -1;
+			if (bev != NULL) {
+				if (close_on_free)
+					sp[0] = -1;
+				/* Verify output callback was registered by writing a
+				 * byte and polling the peer with a bounded timeout. */
+				tt_int_op(bufferevent_write(bev, "x", 1), ==, 0);
+				event_base_loop(base, EVLOOP_NONBLOCK);
+				tt_uint_op(evbuffer_get_length(bufferevent_get_output(bev)), ==, 0);
+				FD_ZERO(&rfds);
+				FD_SET(sp[1], &rfds);
+				tv.tv_sec = 0;
+				tv.tv_usec = 100000;
+				tt_int_op(select((int)sp[1] + 1, &rfds, NULL, NULL, &tv), ==, 1);
+				tt_int_op(recv(sp[1], &ch, 1, 0), ==, 1);
+				tt_int_op(ch, ==, 'x');
+				bufferevent_free(bev);
+				bev = NULL;
+				event_base_loop(base, EVLOOP_NONBLOCK);
+				break;
+			}
+			/* Pump deferred finalization so destructors run now. */
+			event_base_loop(base, EVLOOP_NONBLOCK);
+
+			/* Failed creation must not have closed the caller's fd. */
+			tt_int_op(send(sp[0], "a", 1, 0), ==, 1);
+			FD_ZERO(&rfds);
+			FD_SET(sp[1], &rfds);
+			tv.tv_sec = 0;
+			tv.tv_usec = 100000;
+			tt_int_op(select((int)sp[1] + 1, &rfds, NULL, NULL, &tv), ==, 1);
+			tt_int_op(recv(sp[1], &ch, 1, 0), ==, 1);
+			tt_int_op(ch, ==, 'a');
+		}
+		tt_int_op(n, >, 0);
+		tt_int_op(n, <, 32);
+
+		if (sp[0] != -1) {
+			evutil_closesocket(sp[0]);
+			sp[0] = -1;
+		}
+		if (sp[1] != -1) {
+			evutil_closesocket(sp[1]);
+			sp[1] = -1;
+		}
+	}
+
+end:
+	sock_oom_fail_after = -1;
+	if (bev)
+		bufferevent_free(bev);
+	if (base) {
+		event_base_loop(base, EVLOOP_NONBLOCK);
+		event_base_free(base);
+	}
+	if (sp[0] != -1)
+		evutil_closesocket(sp[0]);
+	if (sp[1] != -1)
+		evutil_closesocket(sp[1]);
+	event_set_mem_functions(NULL, NULL, NULL);
+#endif
+}
+
 static void
 test_bufferevent_filter_data_stuck(void *arg)
 {
@@ -1517,6 +1647,9 @@ struct testcase_t bufferevent_testcases[] = {
 	{ "bufferevent_pair_flush",
 	  test_bufferevent_pair_flush,
 	  TT_FORK|TT_NEED_BASE, &basic_setup, NULL },
+	{ "bufferevent_socket_new_oom",
+	  test_bufferevent_socket_new_oom,
+	  TT_FORK, NULL, NULL },
 	{ "bufferevent_filter_data_stuck",
 	  test_bufferevent_filter_data_stuck,
 	  TT_FORK|TT_NEED_BASE, &basic_setup, NULL },
