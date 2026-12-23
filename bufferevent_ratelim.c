@@ -672,8 +672,11 @@ bufferevent_rate_limit_group_new(struct event_base *base,
 
 	event_assign(&g->master_refill_event, base, -1, EV_PERSIST|EV_FINALIZE,
 	    bev_group_refill_callback_, g);
-	/*XXXX handle event_add failure */
-	event_add(&g->master_refill_event, &cfg->tick_timeout);
+	if (event_add(&g->master_refill_event, &cfg->tick_timeout) < 0) {
+		event_debug_unassign(&g->master_refill_event);
+		mm_free(g);
+		return NULL;
+	}
 
 	EVTHREAD_ALLOC_LOCK(g->lock, EVTHREAD_LOCKTYPE_RECURSIVE);
 
