@@ -99,12 +99,11 @@ bufferevent_pair_elt_new(struct event_base *base,
 		mm_free(bufev);
 		return NULL;
 	}
+	bufferevent_init_generic_timeout_cbs_(&bufev->bev.bev);
 	if (!evbuffer_add_cb(bufev->bev.bev.output, be_pair_outbuf_cb, bufev)) {
 		bufferevent_free(downcast(bufev));
 		return NULL;
 	}
-
-	bufferevent_init_generic_timeout_cbs_(&bufev->bev.bev);
 
 	return bufev;
 }
