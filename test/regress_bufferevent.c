@@ -1445,6 +1445,62 @@ end:;
 	bufferevent_free(bev);
 }
 
+#ifndef EVENT__DISABLE_MM_REPLACEMENT
+static int wm_oom_fail_at = -1;
+static int wm_oom_count = 0;
+
+static void *
+wm_oom_malloc(size_t sz)
+{
+	if (wm_oom_fail_at >= 0 && wm_oom_count++ == wm_oom_fail_at)
+		return NULL;
+	return malloc(sz);
+}
+
+static void *
+wm_oom_realloc(void *ptr, size_t sz)
+{
+	return realloc(ptr, sz);
+}
+
+static void
+wm_oom_free(void *ptr)
+{
+	free(ptr);
+}
+
+static void
+test_bufferevent_setwatermark_oom(void *arg)
+{
+	struct event_base *base = NULL;
+	struct bufferevent *bev = NULL;
+	size_t low = 999, high = 999;
+	(void)arg;
+
+	event_set_mem_functions(wm_oom_malloc, wm_oom_realloc, wm_oom_free);
+	base = event_base_new();
+	tt_assert(base != NULL);
+	bev = bufferevent_socket_new(base, -1, 0);
+	tt_assert(bev != NULL);
+
+	wm_oom_count = 0;
+	wm_oom_fail_at = 0;
+	bufferevent_setwatermark(bev, EV_READ, 0, 128);
+	wm_oom_fail_at = -1;
+
+	tt_int_op(bufferevent_getwatermark(bev, EV_READ, &low, &high), ==, 0);
+	tt_uint_op(high, ==, 0);
+
+end:
+	wm_oom_fail_at = -1;
+	if (bev)
+		bufferevent_free(bev);
+	if (base)
+		event_base_free(base);
+	event_set_mem_functions(NULL, NULL, NULL);
+}
+#endif
+
 struct testcase_t bufferevent_testcases[] = {
 
 	LEGACY(bufferevent, TT_ISOLATED),
@@ -1461,6 +1517,10 @@ struct testcase_t bufferevent_testcases[] = {
 	  &basic_setup, NULL },
 #endif
 	LEGACY(bufferevent_watermarks, TT_ISOLATED),
+#ifndef EVENT__DISABLE_MM_REPLACEMENT
+	{ "bufferevent_setwatermark_oom", test_bufferevent_setwatermark_oom,
+	  TT_FORK|TT_ISOLATED, NULL, NULL },
+#endif
 	LEGACY(bufferevent_pair_watermarks, TT_ISOLATED),
 	LEGACY(bufferevent_filters, TT_ISOLATED),
 	LEGACY(bufferevent_pair_filters, TT_ISOLATED),
