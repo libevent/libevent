@@ -1445,6 +1445,61 @@ end:;
 	bufferevent_free(bev);
 }
 
+#ifndef EVENT__DISABLE_MM_REPLACEMENT
+static int rl_oom_fail_realloc = 0;
+
+static void *
+rl_oom_malloc(size_t sz)
+{
+	return malloc(sz);
+}
+
+static void *
+rl_oom_realloc(void *ptr, size_t sz)
+{
+	if (rl_oom_fail_realloc)
+		return NULL;
+	return realloc(ptr, sz);
+}
+
+static void
+rl_oom_free(void *ptr)
+{
+	free(ptr);
+}
+
+static void
+test_ratelim_group_new_event_add_oom(void *arg)
+{
+	struct event_base *base = NULL;
+	struct ev_token_bucket_cfg *cfg = NULL;
+	struct bufferevent_rate_limit_group *g = NULL;
+	struct timeval tv = { 0, 100000 };
+	(void)arg;
+
+	event_set_mem_functions(rl_oom_malloc, rl_oom_realloc, rl_oom_free);
+	base = event_base_new();
+	tt_assert(base != NULL);
+	cfg = ev_token_bucket_cfg_new(1024, 1024, 1024, 1024, &tv);
+	tt_assert(cfg != NULL);
+
+	rl_oom_fail_realloc = 1;
+	g = bufferevent_rate_limit_group_new(base, cfg);
+	rl_oom_fail_realloc = 0;
+	tt_ptr_op(g, ==, NULL);
+
+end:
+	rl_oom_fail_realloc = 0;
+	if (g)
+		bufferevent_rate_limit_group_free(g);
+	if (cfg)
+		ev_token_bucket_cfg_free(cfg);
+	if (base)
+		event_base_free(base);
+	event_set_mem_functions(NULL, NULL, NULL);
+}
+#endif
+
 struct testcase_t bufferevent_testcases[] = {
 
 	LEGACY(bufferevent, TT_ISOLATED),
@@ -1461,6 +1516,10 @@ struct testcase_t bufferevent_testcases[] = {
 	  &basic_setup, NULL },
 #endif
 	LEGACY(bufferevent_watermarks, TT_ISOLATED),
+#ifndef EVENT__DISABLE_MM_REPLACEMENT
+	{ "ratelim_group_new_event_add_oom", test_ratelim_group_new_event_add_oom,
+	  TT_FORK|TT_ISOLATED, NULL, NULL },
+#endif
 	LEGACY(bufferevent_pair_watermarks, TT_ISOLATED),
 	LEGACY(bufferevent_filters, TT_ISOLATED),
 	LEGACY(bufferevent_pair_filters, TT_ISOLATED),
