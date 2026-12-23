@@ -1345,6 +1345,95 @@ end:
 	return BEV_OK;
 }
 
+#ifndef EVENT__DISABLE_MM_REPLACEMENT
+static int pair_oom_fail_after = -1;
+
+static void *
+pair_oom_malloc(size_t sz)
+{
+	if (pair_oom_fail_after >= 0) {
+		if (pair_oom_fail_after == 0)
+			return NULL;
+		pair_oom_fail_after--;
+	}
+	return malloc(sz);
+}
+
+static void *
+pair_oom_realloc(void *p, size_t sz)
+{
+	if (pair_oom_fail_after >= 0) {
+		if (pair_oom_fail_after == 0)
+			return NULL;
+		pair_oom_fail_after--;
+	}
+	return realloc(p, sz);
+}
+
+static void
+pair_oom_free(void *p)
+{
+	free(p);
+}
+#endif
+
+static void
+test_bufferevent_pair_new_oom(void *arg)
+{
+#ifdef EVENT__DISABLE_MM_REPLACEMENT
+	(void)arg;
+	tt_skip();
+#else
+	struct event_base *base = NULL;
+	struct bufferevent *pair[2] = { NULL, NULL };
+	int n;
+
+	(void)arg;
+	if (getenv("EVENT_DEBUG_MODE"))
+		tt_skip();
+
+	event_set_mem_functions(pair_oom_malloc, pair_oom_realloc, pair_oom_free);
+	base = event_base_new();
+	tt_assert(base);
+
+	for (n = 0; n < 32; n++) {
+		int r;
+		pair[0] = pair[1] = NULL;
+		pair_oom_fail_after = n;
+		r = bufferevent_pair_new(base, 0, pair);
+		pair_oom_fail_after = -1;
+		if (r == 0) {
+			tt_ptr_op(pair[0], !=, NULL);
+			tt_ptr_op(pair[1], !=, NULL);
+			bufferevent_free(pair[0]);
+			bufferevent_free(pair[1]);
+			pair[0] = pair[1] = NULL;
+			event_base_loop(base, EVLOOP_NONBLOCK);
+			break;
+		}
+		tt_int_op(r, ==, -1);
+		tt_ptr_op(pair[0], ==, NULL);
+		tt_ptr_op(pair[1], ==, NULL);
+		/* Pump deferred finalization so destructors run cleanly. */
+		event_base_loop(base, EVLOOP_NONBLOCK);
+	}
+	tt_int_op(n, >, 0);
+	tt_int_op(n, <, 32);
+
+end:
+	pair_oom_fail_after = -1;
+	if (pair[0])
+		bufferevent_free(pair[0]);
+	if (pair[1])
+		bufferevent_free(pair[1]);
+	if (base) {
+		event_base_loop(base, EVLOOP_NONBLOCK);
+		event_base_free(base);
+	}
+	event_set_mem_functions(NULL, NULL, NULL);
+#endif
+}
+
 static void
 test_bufferevent_filter_data_stuck(void *arg)
 {
@@ -1517,6 +1606,9 @@ struct testcase_t bufferevent_testcases[] = {
 	{ "bufferevent_pair_flush",
 	  test_bufferevent_pair_flush,
 	  TT_FORK|TT_NEED_BASE, &basic_setup, NULL },
+	{ "bufferevent_pair_new_oom",
+	  test_bufferevent_pair_new_oom,
+	  TT_FORK, NULL, NULL },
 	{ "bufferevent_filter_data_stuck",
 	  test_bufferevent_filter_data_stuck,
 	  TT_FORK|TT_NEED_BASE, &basic_setup, NULL },
