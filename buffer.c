@@ -1231,6 +1231,10 @@ evbuffer_copyout_from(struct evbuffer *buf, const struct evbuffer_ptr *pos,
 	EVBUFFER_LOCK(buf);
 
 	if (pos) {
+		if (pos->pos < 0 || (size_t)pos->pos > buf->total_len) {
+			result = -1;
+			goto done;
+		}
 		if (datlen > (size_t)(EV_SSIZE_MAX - pos->pos)) {
 			result = -1;
 			goto done;
@@ -1239,6 +1243,10 @@ evbuffer_copyout_from(struct evbuffer *buf, const struct evbuffer_ptr *pos,
 		pos_in_chain = pos->internal_.pos_in_chain;
 		if (datlen + pos->pos > buf->total_len)
 			datlen = buf->total_len - pos->pos;
+		if (datlen > 0 && (chain == NULL || pos_in_chain >= chain->off)) {
+			result = -1;
+			goto done;
+		}
 	} else {
 		chain = buf->first;
 		pos_in_chain = 0;
