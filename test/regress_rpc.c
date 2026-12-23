@@ -926,6 +926,131 @@ end:
 }
 
 
+#ifndef EVENT__DISABLE_MM_REPLACEMENT
+static int hook_meta_fail_after = -1;
+
+static void *
+hook_meta_failing_malloc(size_t sz)
+{
+	if (hook_meta_fail_after == 0)
+		return NULL;
+	if (hook_meta_fail_after > 0)
+		--hook_meta_fail_after;
+	return malloc(sz);
+}
+
+static int hook_meta_oom_ok = 0;
+
+static int
+rpc_hook_add_meta_oom_cb(void *ctx, struct evhttp_request *req,
+    struct evbuffer *evbuf, void *arg)
+{
+	void *data = NULL;
+	size_t data_size = 0;
+	int r;
+	(void)req;
+	(void)evbuf;
+	(void)arg;
+
+	/* Pre-existing hook_meta + metadata entry must survive a failed add. */
+	if (evrpc_hook_add_meta(ctx, "keep", "hello", 6) == 0) {
+		hook_meta_fail_after = 2; /* 0: meta, 1: key, 2: data fails */
+		event_set_mem_functions(hook_meta_failing_malloc, realloc, free);
+		r = evrpc_hook_add_meta(ctx, "drop", "world", 6);
+		event_set_mem_functions(NULL, NULL, NULL);
+		if (r == 1 &&
+		    evrpc_hook_find_meta(ctx, "keep", &data, &data_size) == 0 &&
+		    data_size == 6 && memcmp(data, "hello", 6) == 0) {
+			hook_meta_oom_ok++;
+		}
+	}
+
+	return EVRPC_CONTINUE;
+}
+#endif
+
+static void
+rpc_hook_add_meta_oom(void)
+{
+#ifdef EVENT__DISABLE_MM_REPLACEMENT
+	tinytest_set_test_skipped_();
+#else
+	ev_uint16_t port;
+	struct evhttp *http = NULL;
+	struct evrpc_base *base = NULL;
+	struct evrpc_pool *pool = NULL;
+	struct msg *msg = NULL;
+	struct kill *kill = NULL;
+	struct evrpc_request_wrapper *ctx = NULL;
+	void *data = (void *)1;
+	size_t data_size = 1;
+	int r;
+
+	rpc_setup(&http, &port, &base);
+	pool = rpc_pool_with_connection(port);
+	tt_assert(pool);
+
+	tt_assert(evrpc_add_hook(pool, EVRPC_OUTPUT, rpc_hook_add_meta_oom_cb, NULL));
+
+	msg = msg_new();
+	tt_assert(msg);
+	EVTAG_ASSIGN(msg, from_name, "niels");
+	EVTAG_ASSIGN(msg, to_name, "tester");
+	kill = kill_new();
+	tt_assert(kill);
+
+	/*
+	 * Create a fresh request wrapper whose hook_meta is NULL and exercise:
+	 *  1) evrpc_hook_meta_new_() OOM (store == NULL -> must not deref NULL)
+	 *  2) mm_strdup(key) OOM (meta->data uninitialized -> must not free garbage
+	 *     and must clear req->hook_meta so later free does not double-free)
+	 *  3) zero-length metadata add/find without NULL memcpy UB
+	 *  4) hook callback where pre-existing hook_meta + metadata must survive OOM
+	 */
+	ctx = EVRPC_MAKE_CTX(Message, msg, kill, pool, msg, kill, GotKillCb, NULL);
+	tt_assert(ctx);
+
+	hook_meta_fail_after = 0; /* evrpc_hook_meta_new_() fails */
+	event_set_mem_functions(hook_meta_failing_malloc, realloc, free);
+	r = evrpc_hook_add_meta(ctx, "k1", "val", 4);
+	event_set_mem_functions(NULL, NULL, NULL);
+	tt_int_op(r, ==, 1);
+
+	hook_meta_fail_after = 2; /* 0: store, 1: meta, 2: mm_strdup(key) fails */
+	event_set_mem_functions(hook_meta_failing_malloc, realloc, free);
+	r = evrpc_hook_add_meta(ctx, "k2", "val", 4);
+	event_set_mem_functions(NULL, NULL, NULL);
+	tt_int_op(r, ==, 1);
+
+	/* Verify zero-length data with NULL pointer succeeds and finds cleanly. */
+	r = evrpc_hook_add_meta(ctx, "empty", NULL, 0);
+	tt_int_op(r, ==, 0);
+	tt_int_op(evrpc_hook_find_meta(ctx, "empty", &data, &data_size), ==, 0);
+	tt_ptr_op(data, ==, NULL);
+	tt_uint_op(data_size, ==, 0);
+
+	hook_meta_oom_ok = 0;
+	test_ok = 0;
+	evrpc_make_request(ctx);
+	event_dispatch();
+	tt_int_op(test_ok, ==, 1);
+	tt_int_op(hook_meta_oom_ok, ==, 1);
+
+end:
+	event_set_mem_functions(NULL, NULL, NULL);
+	if (base)
+		rpc_teardown(base);
+	if (msg)
+		msg_free(msg);
+	if (kill)
+		kill_free(kill);
+	if (pool)
+		evrpc_pool_free(pool);
+	if (http)
+		evhttp_free(http);
+#endif
+}
+
 #define RPC_LEGACY(name)						\
 	{ #name, run_legacy_test_fn, TT_FORK|TT_NEED_BASE|TT_LEGACY,	\
 		    &legacy_setup,					\
@@ -947,6 +1072,7 @@ struct testcase_t rpc_testcases[] = {
 	RPC_LEGACY(invalid_type),
 	RPC_LEGACY(client_timeout),
 	RPC_LEGACY(test),
+	RPC_LEGACY(hook_add_meta_oom),
 
 	END_OF_TESTCASES,
 };
