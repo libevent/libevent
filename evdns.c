@@ -1063,6 +1063,7 @@ reply_schedule_callback(struct request *const req, u32 ttl, u32 err, struct repl
 		memcpy(&handle->reply, reply, sizeof(struct reply));
 		/* We've taken ownership of the data. */
 		reply->data.raw = NULL;
+		reply->cname = NULL;
 	}
 
 	handle->pending_cb = 1;
@@ -1351,6 +1352,8 @@ reply_parse(struct evdns_base *base, u8 *packet, int length)
 	 */
 	buf_size = MAX(length - j, EVDNS_NAME_MAX);
 	reply.data.raw = mm_malloc(buf_size);
+	if (!reply.data.raw)
+		goto err;
 
 	/* now we have the answer section which looks like
 	 * <label:name><u16:type><u16:class><u32:ttl><u16:len><data...>
@@ -1397,8 +1400,11 @@ reply_parse(struct evdns_base *base, u8 *packet, int length)
 			if (name_parse(packet, length, &j, cname,
 				sizeof(cname))<0)
 				goto err;
-			if (req->need_cname)
+			if (req->need_cname) {
+				if (reply.cname)
+					mm_free(reply.cname);
 				reply.cname = mm_strdup(cname);
+			}
 			if (req->put_cname_in_ptr && !*req->put_cname_in_ptr)
 				*req->put_cname_in_ptr = mm_strdup(cname);
 		} else if (type == TYPE_AAAA && class == CLASS_INET) {
@@ -1460,12 +1466,16 @@ reply_parse(struct evdns_base *base, u8 *packet, int length)
 	reply_handle(req, flags, ttl_r, &reply);
 	if (reply.data.raw)
 		mm_free(reply.data.raw);
+	if (reply.cname)
+		mm_free(reply.cname);
 	return 0;
  err:
 	if (req)
 		reply_handle(req, flags, 0, NULL);
 	if (reply.data.raw)
 		mm_free(reply.data.raw);
+	if (reply.cname)
+		mm_free(reply.cname);
 	return -1;
 }
 
