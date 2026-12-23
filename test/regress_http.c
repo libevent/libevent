@@ -4423,6 +4423,45 @@ static void http_connection_fail_test(void *arg)
 { http_connection_fail_test_impl(arg, 0); }
 
 static void
+http_make_request_connect_fail_cb(struct evhttp_request *req, void *arg)
+{
+	(void)req;
+	(void)arg;
+}
+
+static void
+http_make_request_connect_fail_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct evhttp_connection *evcon = NULL;
+	struct evhttp_request *req = NULL;
+	struct evhttp_request *owned_req = NULL;
+
+	evcon = evhttp_connection_base_new(data->base, NULL, "127.0.0.1", 80);
+	tt_assert(evcon);
+	/* TEST-NET-1 (RFC 5737) is not a local address, so bind_socket() fails. */
+	evhttp_connection_set_local_address(evcon, "192.0.2.1");
+
+	/* Non-owned request: evhttp_make_request() must free it on failure. */
+	req = evhttp_request_new(http_make_request_connect_fail_cb, NULL);
+	tt_assert(req);
+	tt_int_op(evhttp_make_request(evcon, req, EVHTTP_REQ_GET, "/test"), ==, -1);
+
+	/* User-owned request: must not be freed, and req->evcon must be cleared. */
+	owned_req = evhttp_request_new(http_make_request_connect_fail_cb, NULL);
+	tt_assert(owned_req);
+	evhttp_request_own(owned_req);
+	tt_int_op(evhttp_make_request(evcon, owned_req, EVHTTP_REQ_GET, "/owned"), ==, -1);
+	tt_ptr_op(evhttp_request_get_connection(owned_req), ==, NULL);
+
+end:
+	if (owned_req)
+		evhttp_request_free(owned_req);
+	if (evcon)
+		evhttp_connection_free(evcon);
+}
+
+static void
 http_connection_retry_done(struct evhttp_request *req, void *arg)
 {
 	tt_assert(req);
@@ -6237,6 +6276,7 @@ struct testcase_t http_testcases[] = {
 	HTTP(stream_in_cancel),
 
 	HTTP(connection_fail),
+	HTTP(make_request_connect_fail),
 	{ "connection_retry", http_connection_retry_test, TT_ISOLATED|TT_OFF_BY_DEFAULT, &basic_setup, NULL },
 	{ "connection_retry_conn_address", http_connection_retry_conn_address_test,
 	  TT_ISOLATED|TT_OFF_BY_DEFAULT, &basic_setup, NULL },

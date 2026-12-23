@@ -3140,8 +3140,11 @@ evhttp_make_request(struct evhttp_connection *evcon,
 		 * evhttp_connection_connect_(), assumes that req lies in
 		 * evcon->requests.  Thus, enqueue the request in advance and
 		 * remove it in the error case. */
-		if (res != 0)
+		if (res != 0) {
 			TAILQ_REMOVE(&evcon->requests, req, next);
+			req->evcon = NULL;
+			evhttp_request_free_auto(req);
+		}
 
 		return (res);
 	}
