@@ -715,6 +715,10 @@ evrpc_schedule_request(struct evhttp_connection *connection,
 	return (0);
 
 error:
+	if (req != NULL) {
+		ctx->req = NULL;
+		evhttp_request_free(req);
+	}
 	memset(&status, 0, sizeof(status));
 	status.error = EVRPC_STATUS_ERR_UNSTARTED;
 	(*ctx->cb)(&status, ctx->request, ctx->reply, ctx->cb_arg);
@@ -732,6 +736,7 @@ evrpc_schedule_request_closure(void *arg, enum EVRPC_HOOK_RESULT hook_res)
 	struct evrpc_status status;
 	char *uri = NULL;
 	int res = 0;
+	int req_handed_off = 0;
 
 	if (hook_res == EVRPC_TERMINATE)
 		goto error;
@@ -751,6 +756,7 @@ evrpc_schedule_request_closure(void *arg, enum EVRPC_HOOK_RESULT hook_res)
 	}
 
 	/* start the request over the connection */
+	req_handed_off = 1;
 	res = evhttp_make_request(connection, req, EVHTTP_REQ_POST, uri);
 	mm_free(uri);
 
@@ -760,6 +766,11 @@ evrpc_schedule_request_closure(void *arg, enum EVRPC_HOOK_RESULT hook_res)
 	return;
 
 error:
+	event_del(&ctx->ev_timeout);
+	if (!req_handed_off && req != NULL) {
+		ctx->req = NULL;
+		evhttp_request_free(req);
+	}
 	memset(&status, 0, sizeof(status));
 	status.error = EVRPC_STATUS_ERR_UNSTARTED;
 	(*ctx->cb)(&status, ctx->request, ctx->reply, ctx->cb_arg);
