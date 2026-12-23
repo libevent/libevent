@@ -926,6 +926,78 @@ end:
 }
 
 
+static struct evrpc_base *resume_free_base_ptr = NULL;
+
+static void
+ResumeFreeMessageCb(EVRPC_STRUCT(Message)* rpc, void *arg)
+{
+	struct kill *kill = rpc->reply;
+	(void)arg;
+
+	EVTAG_ASSIGN(kill, weapon, "dagger");
+	EVTAG_ASSIGN(kill, action, "wave around like an idiot");
+	EVRPC_REQUEST_DONE(rpc);
+
+	/* Freeing evrpc_base inside the resumed callback frees paused_requests. */
+	if (resume_free_base_ptr != NULL) {
+		evrpc_free(resume_free_base_ptr);
+		resume_free_base_ptr = NULL;
+	}
+}
+
+static void
+rpc_resume_request_free_base(void)
+{
+	ev_uint16_t port;
+	struct evhttp *http = NULL;
+	struct evrpc_base *base = NULL;
+	struct evrpc_pool *pool = NULL;
+	struct msg *msg = NULL;
+	struct kill *kill = NULL;
+
+	http = http_setup(&port);
+	tt_assert(http);
+	base = evrpc_init(http);
+	tt_assert(base);
+	resume_free_base_ptr = base;
+
+	EVRPC_REGISTER(base, Message, msg, kill, ResumeFreeMessageCb, NULL);
+	tt_assert(evrpc_add_hook(base, EVRPC_INPUT, rpc_hook_pause, base));
+
+	pool = rpc_pool_with_connection(port);
+	tt_assert(pool);
+
+	msg = msg_new();
+	tt_assert(msg);
+	EVTAG_ASSIGN(msg, from_name, "niels");
+	EVTAG_ASSIGN(msg, to_name, "tester");
+	kill = kill_new();
+	tt_assert(kill);
+
+	test_ok = 0;
+	hook_pause_cb_called = 0;
+	EVRPC_MAKE_REQUEST(Message, pool, msg, kill, GotKillCb, NULL);
+	event_dispatch();
+
+	tt_int_op(test_ok, ==, 1);
+	tt_int_op(hook_pause_cb_called, ==, 1);
+	tt_ptr_op(resume_free_base_ptr, ==, NULL);
+
+end:
+	if (resume_free_base_ptr != NULL) {
+		evrpc_free(resume_free_base_ptr);
+		resume_free_base_ptr = NULL;
+	}
+	if (msg)
+		msg_free(msg);
+	if (kill)
+		kill_free(kill);
+	if (pool)
+		evrpc_pool_free(pool);
+	if (http)
+		evhttp_free(http);
+}
+
 #define RPC_LEGACY(name)						\
 	{ #name, run_legacy_test_fn, TT_FORK|TT_NEED_BASE|TT_LEGACY,	\
 		    &legacy_setup,					\
@@ -947,6 +1019,7 @@ struct testcase_t rpc_testcases[] = {
 	RPC_LEGACY(invalid_type),
 	RPC_LEGACY(client_timeout),
 	RPC_LEGACY(test),
+	RPC_LEGACY(resume_request_free_base),
 
 	END_OF_TESTCASES,
 };

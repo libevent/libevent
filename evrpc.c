@@ -789,6 +789,7 @@ evrpc_resume_request(void *vbase, void *ctx, enum EVRPC_HOOK_RESULT res)
 	struct evrpc_hooks_ *base = vbase;
 	struct evrpc_pause_list *head = &base->pause_requests;
 	struct evrpc_hook_ctx *pause;
+	void (*cb)(void *, enum EVRPC_HOOK_RESULT);
 
 	TAILQ_FOREACH(pause, head, next) {
 		if (pause->ctx == ctx)
@@ -798,9 +799,11 @@ evrpc_resume_request(void *vbase, void *ctx, enum EVRPC_HOOK_RESULT res)
 	if (pause == NULL)
 		return (-1);
 
-	(*pause->cb)(pause->ctx, res);
+	cb = pause->cb;
 	TAILQ_REMOVE(head, pause, next);
 	mm_free(pause);
+
+	(*cb)(ctx, res);
 	return (0);
 }
 
