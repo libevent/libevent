@@ -5466,17 +5466,21 @@ evdns_cache_lookup(struct evdns_base *base,
 			ai_new = evutil_new_addrinfo_(e->ai_addr, e->ai_addrlen, hints);
 			if (!ai_new) {
 				n_found = 0;
-				goto out;
+				break;
 			}
 			if (want_cname) {
 				ai_new->ai_canonname = mm_strdup(e->ai_canonname);
+				if (!ai_new->ai_canonname) {
+					evutil_freeaddrinfo(ai_new);
+					n_found = 0;
+					break;
+				}
 			}
 			sockaddr_setport(ai_new->ai_addr, port);
 			ai = evutil_addrinfo_append_(ai, ai_new);
 		}
 	}
 	EVDNS_UNLOCK(base);
-out:
 	if (n_found) {
 		if (!ai) {
 			return EVUTIL_EAI_ADDRFAMILY;
@@ -5729,13 +5733,12 @@ evdns_getaddrinfo_fromhosts(struct evdns_base *base,
 		ai_new = evutil_new_addrinfo_(&e->addr.sa, e->addrlen, hints);
 		if (!ai_new) {
 			n_found = 0;
-			goto out;
+			break;
 		}
 		sockaddr_setport(ai_new->ai_addr, port);
 		ai = evutil_addrinfo_append_(ai, ai_new);
 	}
 	EVDNS_UNLOCK(base);
-out:
 	if (n_found) {
 		if (!ai) {
 			return EVUTIL_EAI_ADDRFAMILY;
