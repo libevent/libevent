@@ -622,14 +622,19 @@ bufferevent_setwatermark(struct bufferevent *bufev, short events,
 						    bufferevent_inbuf_wm_cb,
 						    bufev);
 			}
-			evbuffer_cb_set_flags(bufev->input,
-				      bufev_private->read_watermarks_cb,
-				      EVBUFFER_CB_ENABLED|EVBUFFER_CB_NODEFER);
-
-			if (evbuffer_get_length(bufev->input) >= highmark)
-				bufferevent_wm_suspend_read(bufev);
-			else if (evbuffer_get_length(bufev->input) < highmark)
+			if (bufev_private->read_watermarks_cb == NULL) {
+				bufev->wm_read.high = 0;
 				bufferevent_wm_unsuspend_read(bufev);
+			} else {
+				evbuffer_cb_set_flags(bufev->input,
+					      bufev_private->read_watermarks_cb,
+					      EVBUFFER_CB_ENABLED|EVBUFFER_CB_NODEFER);
+
+				if (evbuffer_get_length(bufev->input) >= highmark)
+					bufferevent_wm_suspend_read(bufev);
+				else if (evbuffer_get_length(bufev->input) < highmark)
+					bufferevent_wm_unsuspend_read(bufev);
+			}
 		} else {
 			/* There is now no high-water mark for read. */
 			if (bufev_private->read_watermarks_cb)
