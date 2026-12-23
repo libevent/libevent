@@ -1039,6 +1039,8 @@ evrpc_hook_associate_meta_(struct evrpc_hook_meta **pctx,
 static void
 evrpc_hook_context_free_(struct evrpc_hook_meta *ctx)
 {
+	if (ctx == NULL)
+		return;
 	evrpc_meta_data_free(&ctx->meta_data);
 	mm_free(ctx);
 }
@@ -1051,30 +1053,37 @@ evrpc_hook_add_meta(void *ctx, const char *key,
 	struct evrpc_request_wrapper *req = ctx;
 	struct evrpc_hook_meta *store = NULL;
 	struct evrpc_meta *meta = NULL;
+	int created_store = 0;
 
-	if ((store = req->hook_meta) == NULL)
+	if ((store = req->hook_meta) == NULL) {
 		store = req->hook_meta = evrpc_hook_meta_new_();
+		if (!store)
+			return 1;
+		created_store = 1;
+	}
 
-	if (!store)
-		goto err;
-
-	meta = mm_malloc(sizeof(struct evrpc_meta));
+	meta = mm_calloc(1, sizeof(struct evrpc_meta));
 	if (!meta)
 		goto err;
 	meta->key = mm_strdup(key);
 	if (!meta->key)
 		goto err;
 	meta->data_size = data_size;
-	meta->data = mm_malloc(data_size);
-	if (!meta->data)
-		goto err;
-	memcpy(meta->data, data, data_size);
+	if (data_size > 0) {
+		meta->data = mm_malloc(data_size);
+		if (!meta->data)
+			goto err;
+		memcpy(meta->data, data, data_size);
+	}
 
 	TAILQ_INSERT_TAIL(&store->meta_data, meta, next);
 	return 0;
 
 err:
-	evrpc_hook_context_free_(store);
+	if (created_store) {
+		evrpc_hook_context_free_(store);
+		req->hook_meta = NULL;
+	}
 	if (meta) {
 		mm_free(meta->data);
 		mm_free(meta->key);
