@@ -374,7 +374,11 @@ bufferevent_socket_new(struct event_base *base, evutil_socket_t fd,
 	event_assign(&bufev->ev_write, bufev->ev_base, fd,
 	    EV_WRITE|EV_PERSIST|EV_FINALIZE, bufferevent_writecb, bufev);
 
-	evbuffer_add_cb(bufev->output, bufferevent_socket_outbuf_cb, bufev);
+	if (!evbuffer_add_cb(bufev->output, bufferevent_socket_outbuf_cb, bufev)) {
+		bufev_p->options &= ~BEV_OPT_CLOSE_ON_FREE;
+		bufferevent_free(bufev);
+		return NULL;
+	}
 
 	evbuffer_freeze(bufev->input, 0);
 	evbuffer_freeze(bufev->output, 1);
