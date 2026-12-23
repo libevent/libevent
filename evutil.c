@@ -2328,9 +2328,15 @@ evutil_inet_pton(int af, const char *src, void *dst)
 				words[i++] = (ev_uint16_t)r;
 				setWords++;
 				src = next;
-				if (*src != ':' && src != eow)
+				if (*src == ':') {
+					if (!dot && src + 1 == eow)
+						return 0;
+					++src;
+				} else if (src == eow && !dot) {
+					break;
+				} else {
 					return 0;
-				++src;
+				}
 			} else if (*src == ':' && i > 0 && gapPos==-1) {
 				gapPos = i;
 				++src;
