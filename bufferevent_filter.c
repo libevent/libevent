@@ -193,9 +193,22 @@ bufferevent_filter_new(struct bufferevent *underlying,
 		mm_free(bufev_f);
 		return NULL;
 	}
+	bufferevent_init_generic_timeout_cbs_(downcast(bufev_f));
 	if (options & BEV_OPT_THREADSAFE) {
 		bufferevent_enable_locking_(downcast(bufev_f), NULL);
 	}
+
+	bufev_f->inbuf_cb = evbuffer_add_cb(downcast(bufev_f)->input,
+		bufferevent_filtered_inbuf_cb, bufev_f);
+	if (!bufev_f->inbuf_cb)
+		goto err;
+	evbuffer_cb_clear_flags(downcast(bufev_f)->input, bufev_f->inbuf_cb,
+		EVBUFFER_CB_ENABLED);
+
+	bufev_f->outbuf_cb = evbuffer_add_cb(downcast(bufev_f)->output,
+	   bufferevent_filtered_outbuf_cb, bufev_f);
+	if (!bufev_f->outbuf_cb)
+		goto err;
 
 	bufev_f->underlying = underlying;
 
@@ -207,27 +220,23 @@ bufferevent_filter_new(struct bufferevent *underlying,
 	bufferevent_setcb(bufev_f->underlying,
 	    be_filter_readcb, be_filter_writecb, be_filter_eventcb, bufev_f);
 
-	bufev_f->inbuf_cb = evbuffer_add_cb(downcast(bufev_f)->input,
-		bufferevent_filtered_inbuf_cb, bufev_f);
-	evbuffer_cb_clear_flags(downcast(bufev_f)->input, bufev_f->inbuf_cb,
-		EVBUFFER_CB_ENABLED);
-
-	bufev_f->outbuf_cb = evbuffer_add_cb(downcast(bufev_f)->output,
-	   bufferevent_filtered_outbuf_cb, bufev_f);
-
-	bufferevent_init_generic_timeout_cbs_(downcast(bufev_f));
 	bufferevent_incref_(underlying);
 
 	bufferevent_enable(underlying, EV_READ|EV_WRITE);
 	bufferevent_suspend_read_(underlying, BEV_SUSPEND_FILT_READ);
 
 	return downcast(bufev_f);
+err:
+	bufferevent_free(downcast(bufev_f));
+	return NULL;
 }
 
 static void
 be_filter_unlink(struct bufferevent *bev)
 {
 	struct bufferevent_filtered *bevf = upcast(bev);
+	if (!bevf->underlying)
+		return;
 	if (bevf->bev.options & BEV_OPT_CLOSE_ON_FREE) {
 		/* Yes, there is also a decref in bufferevent_decref_.
 		 * That decref corresponds to the incref when we set
@@ -241,13 +250,11 @@ be_filter_unlink(struct bufferevent *bev)
 			bufferevent_free(bevf->underlying);
 		}
 	} else {
-		if (bevf->underlying) {
-			if (bevf->underlying->errorcb == be_filter_eventcb)
-				bufferevent_setcb(bevf->underlying,
-				    NULL, NULL, NULL, NULL);
-			bufferevent_unsuspend_read_(bevf->underlying,
-			    BEV_SUSPEND_FILT_READ);
-		}
+		if (bevf->underlying->errorcb == be_filter_eventcb)
+			bufferevent_setcb(bevf->underlying,
+			    NULL, NULL, NULL, NULL);
+		bufferevent_unsuspend_read_(bevf->underlying,
+		    BEV_SUSPEND_FILT_READ);
 	}
 }
 

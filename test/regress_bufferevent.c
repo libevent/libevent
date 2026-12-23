@@ -1345,6 +1345,128 @@ end:
 	return BEV_OK;
 }
 
+
+#ifndef EVENT__DISABLE_MM_REPLACEMENT
+static int oom_fail_after = -1;
+
+static void *
+oom_malloc(size_t sz)
+{
+	if (oom_fail_after == 0)
+		return NULL;
+	if (oom_fail_after > 0)
+		oom_fail_after--;
+	return malloc(sz);
+}
+
+static void *
+oom_realloc(void *ptr, size_t sz)
+{
+	return realloc(ptr, sz);
+}
+
+static void
+oom_free(void *ptr)
+{
+	free(ptr);
+}
+
+static void
+filter_oom_free_ctx(void *ctx)
+{
+	int *freed = ctx;
+	(*freed)++;
+}
+
+static void
+filter_oom_sentinel_readcb(struct bufferevent *bev, void *ctx)
+{
+	(void)bev;
+	(void)ctx;
+}
+#endif
+
+static void
+test_bufferevent_filter_new_oom(void *arg)
+{
+#ifdef EVENT__DISABLE_MM_REPLACEMENT
+	(void)arg;
+	tt_skip();
+#else
+	struct basic_test_data *data = arg;
+	struct bufferevent *pair[2] = {NULL, NULL};
+	struct bufferevent *filter = NULL;
+	bufferevent_data_cb readcb = NULL;
+	void *cbarg = NULL;
+	int ctx_freed = 0;
+	int sentinel = 42;
+	int close_on_free;
+	int n;
+
+	event_set_mem_functions(oom_malloc, oom_realloc, oom_free);
+
+	for (close_on_free = 0; close_on_free <= 1; close_on_free++) {
+		int opts = close_on_free ? BEV_OPT_CLOSE_ON_FREE : 0;
+
+		tt_int_op(bufferevent_pair_new(data->base, 0, pair), ==, 0);
+		bufferevent_setcb(pair[0], filter_oom_sentinel_readcb, NULL,
+		    NULL, &sentinel);
+
+		/* Fail each successive allocation during bufferevent_filter_new() */
+		for (n = 0; n < 16; n++) {
+			ctx_freed = 0;
+			oom_fail_after = n;
+			filter = bufferevent_filter_new(pair[0], NULL, NULL,
+			    opts, filter_oom_free_ctx, &ctx_freed);
+			oom_fail_after = -1;
+
+			if (filter != NULL) {
+				/* Reached full success; clean up and stop. */
+				bufferevent_free(filter);
+				filter = NULL;
+				if (close_on_free)
+					pair[0] = NULL;
+				event_base_loop(data->base, EVLOOP_NONBLOCK);
+				tt_int_op(ctx_freed, ==, 1);
+				break;
+			}
+
+			/* Pump deferred finalization so destructors run now. */
+			event_base_loop(data->base, EVLOOP_NONBLOCK);
+
+			/* On failure, context must not be freed and underlying
+			 * callbacks must remain intact. */
+			tt_int_op(ctx_freed, ==, 0);
+			bufferevent_getcb(pair[0], &readcb, NULL, NULL, &cbarg);
+			tt_ptr_op(readcb, ==, filter_oom_sentinel_readcb);
+			tt_ptr_op(cbarg, ==, &sentinel);
+		}
+		tt_int_op(n, >, 0);
+		tt_int_op(n, <, 16);
+
+		if (pair[0]) {
+			bufferevent_free(pair[0]);
+			pair[0] = NULL;
+		}
+		if (pair[1]) {
+			bufferevent_free(pair[1]);
+			pair[1] = NULL;
+		}
+		event_base_loop(data->base, EVLOOP_NONBLOCK);
+	}
+
+end:
+	oom_fail_after = -1;
+	event_set_mem_functions(NULL, NULL, NULL);
+	if (filter)
+		bufferevent_free(filter);
+	if (pair[0])
+		bufferevent_free(pair[0]);
+	if (pair[1])
+		bufferevent_free(pair[1]);
+#endif
+}
+
 static void
 test_bufferevent_filter_data_stuck(void *arg)
 {
@@ -1516,6 +1638,9 @@ struct testcase_t bufferevent_testcases[] = {
 	  TT_FORK|TT_NEED_BASE, &basic_setup, NULL },
 	{ "bufferevent_pair_flush",
 	  test_bufferevent_pair_flush,
+	  TT_FORK|TT_NEED_BASE, &basic_setup, NULL },
+	{ "bufferevent_filter_new_oom",
+	  test_bufferevent_filter_new_oom,
 	  TT_FORK|TT_NEED_BASE, &basic_setup, NULL },
 	{ "bufferevent_filter_data_stuck",
 	  test_bufferevent_filter_data_stuck,
