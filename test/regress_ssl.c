@@ -767,6 +767,110 @@ end:
 		event_base_loop(base, EVLOOP_ONCE);
 }
 
+#ifndef EVENT__DISABLE_MM_REPLACEMENT
+static int ssl_oom_fail_countdown = -1;
+static int ssl_oom_hit = 0;
+
+static void *
+ssl_oom_malloc(size_t sz)
+{
+	if (ssl_oom_fail_countdown > 0 && --ssl_oom_fail_countdown == 0) {
+		ssl_oom_hit = 1;
+		return NULL;
+	}
+	return malloc(sz);
+}
+
+static void *
+ssl_oom_realloc(void *ptr, size_t sz)
+{
+	return realloc(ptr, sz);
+}
+
+static void
+ssl_oom_free(void *ptr)
+{
+	free(ptr);
+}
+
+static void
+regress_bufferevent_ssl_new_oom(void *arg)
+{
+	struct event_base *base = NULL;
+	struct bufferevent *bev = NULL;
+	struct bufferevent *underlying = NULL;
+	SSL *ssl = NULL;
+	static const int opts_list[2] = { 0, BEV_OPT_CLOSE_ON_FREE };
+	int oi, mode, n;
+	(void)arg;
+
+	event_set_mem_functions(ssl_oom_malloc, ssl_oom_realloc, ssl_oom_free);
+	base = event_base_new();
+	tt_assert(base);
+
+	for (mode = 0; mode < 2; mode++) {
+		for (oi = 0; oi < 2; oi++) {
+			int opts = opts_list[oi];
+			for (n = 1; n <= 16; n++) {
+				if (mode == 1) {
+					underlying = bufferevent_socket_new(
+					    base, -1, BEV_OPT_CLOSE_ON_FREE);
+					tt_assert(underlying);
+				}
+				ssl = SSL_new(get_ssl_ctx(SSL_IS_CLIENT));
+				tt_assert(ssl);
+
+				ssl_oom_hit = 0;
+				ssl_oom_fail_countdown = n;
+				if (mode == 0) {
+					bev = bufferevent_ssl_socket_new(base, -1, ssl,
+					    BUFFEREVENT_SSL_CONNECTING, opts);
+				} else {
+					bev = bufferevent_ssl_filter_new(base, underlying,
+					    ssl, BUFFEREVENT_SSL_CONNECTING, opts);
+				}
+				ssl_oom_fail_countdown = -1;
+
+				if (ssl_oom_hit) {
+					tt_ptr_op(bev, ==, NULL);
+					if (!(opts & BEV_OPT_CLOSE_ON_FREE))
+						SSL_free(ssl);
+					ssl = NULL;
+					if (underlying) {
+						bufferevent_free(underlying);
+						underlying = NULL;
+					}
+				} else {
+					tt_assert(bev != NULL);
+					bufferevent_free(bev);
+					bev = NULL;
+					if (!(opts & BEV_OPT_CLOSE_ON_FREE))
+						SSL_free(ssl);
+					ssl = NULL;
+					if (underlying) {
+						bufferevent_free(underlying);
+						underlying = NULL;
+					}
+					break;
+				}
+			}
+			tt_int_op(ssl_oom_hit, ==, 0);
+		}
+	}
+
+end:
+	if (bev)
+		bufferevent_free(bev);
+	if (underlying)
+		bufferevent_free(underlying);
+	if (ssl)
+		SSL_free(ssl);
+	if (base)
+		event_base_free(base);
+	event_set_mem_functions(NULL, NULL, NULL);
+}
+#endif
+
 struct testcase_t TESTCASES_NAME[] = {
 #define T(a) ((void *)(a))
 	{ "bufferevent_socketpair", regress_bufferevent_openssl,
@@ -854,6 +958,10 @@ struct testcase_t TESTCASES_NAME[] = {
 	  TT_FORK|TT_NEED_BASE, &ssl_setup, T(REGRESS_DEFERRED_CALLBACKS) },
 	{ "bufferevent_wm_filter_defer", regress_bufferevent_openssl_wm,
 	  TT_FORK|TT_NEED_BASE, &ssl_setup, T(REGRESS_OPENSSL_FILTER|REGRESS_DEFERRED_CALLBACKS) },
+#ifndef EVENT__DISABLE_MM_REPLACEMENT
+	{ "bufferevent_new_oom", regress_bufferevent_ssl_new_oom,
+	  TT_FORK, &ssl_setup, NULL },
+#endif
 
 #undef T
 

@@ -927,18 +927,20 @@ be_ssl_destruct(struct bufferevent *bev)
 {
 	struct bufferevent_ssl *bev_ssl = bufferevent_ssl_upcast(bev);
 
-	if (bev_ssl->bev.options & BEV_OPT_CLOSE_ON_FREE) {
-		if (! bev_ssl->underlying) {
-			evutil_socket_t fd = bev_ssl->ssl_ops->get_fd(bev_ssl);
-			/* NOTE: This is dirty shutdown, to send close_notify one of the
-			 * following should be used:
-			 * - SSL_shutdown()
-			 * - mbedtls_ssl_close_notify() */
-			if (fd >= 0)
-				evutil_closesocket(fd);
+	if (bev_ssl->ssl) {
+		if (bev_ssl->bev.options & BEV_OPT_CLOSE_ON_FREE) {
+			if (! bev_ssl->underlying) {
+				evutil_socket_t fd = bev_ssl->ssl_ops->get_fd(bev_ssl);
+				/* NOTE: This is dirty shutdown, to send close_notify one of the
+				 * following should be used:
+				 * - SSL_shutdown()
+				 * - mbedtls_ssl_close_notify() */
+				if (fd >= 0)
+					evutil_closesocket(fd);
+			}
 		}
+		bev_ssl->ssl_ops->free(bev_ssl->ssl, bev_ssl->bev.options);
 	}
-	bev_ssl->ssl_ops->free(bev_ssl->ssl, bev_ssl->bev.options);
 }
 
 static int
@@ -1043,24 +1045,32 @@ bufferevent_ssl_new_impl(struct event_base *base,
 	bev_p = &bev_ssl->bev;
 
 	if (bufferevent_init_common_(bev_p, base,
-		&bufferevent_ops_ssl, tmp_options) < 0)
+		&bufferevent_ops_ssl, tmp_options) < 0) {
+		mm_free(bev_ssl);
+		bev_ssl = NULL;
 		goto err;
+	}
+
+	bufferevent_init_generic_timeout_cbs_(&bev_ssl->bev.bev);
 
 	bev_ssl->ssl_ops = ssl_ops;
 
 	bev_ssl->ssl = bev_ssl->ssl_ops->init(ssl);
-
-	bev_ssl->underlying = underlying;
+	if (!bev_ssl->ssl)
+		goto err;
 
 	bev_ssl->outbuf_cb = evbuffer_add_cb(bev_p->bev.output,
 	    be_ssl_outbuf_cb, bev_ssl);
+	if (!bev_ssl->outbuf_cb)
+		goto err;
 
-	if (options & BEV_OPT_THREADSAFE)
-		bufferevent_enable_locking_(&bev_ssl->bev.bev, NULL);
-
-	if (underlying) {
-		bufferevent_init_generic_timeout_cbs_(&bev_ssl->bev.bev);
+	bev_ssl->underlying = underlying;
+	if (underlying)
 		bufferevent_incref_(underlying);
+
+	if (options & BEV_OPT_THREADSAFE) {
+		if (bufferevent_enable_locking_(&bev_ssl->bev.bev, NULL) < 0)
+			goto err;
 	}
 
 	bev_ssl->old_state = state;
@@ -1083,12 +1093,14 @@ bufferevent_ssl_new_impl(struct event_base *base,
 	return &bev_ssl->bev.bev;
 err:
 	if (bev_ssl) {
-		if (bev_ssl->ssl && bev_ssl->ssl_ops && options & BEV_OPT_CLOSE_ON_FREE)
+		if (bev_ssl->ssl && bev_ssl->ssl_ops)
 			bev_ssl->ssl_ops->free(bev_ssl->ssl, options);
+		else if (ssl && (options & BEV_OPT_CLOSE_ON_FREE))
+			ssl_ops->free_raw(ssl);
 		bev_ssl->ssl = NULL;
 		bufferevent_free(&bev_ssl->bev.bev);
 	} else {
-		if (ssl && options & BEV_OPT_CLOSE_ON_FREE)
+		if (ssl && (options & BEV_OPT_CLOSE_ON_FREE))
 			ssl_ops->free_raw(ssl);
 	}
 	return NULL;
