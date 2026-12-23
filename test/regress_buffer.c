@@ -2939,6 +2939,21 @@ test_evbuffer_copyout(void *dummy)
 	/* That was supposed to be nondestructive, too */
 	tt_int_op(206, ==, evbuffer_get_length(buf));
 
+	/* Invalid / not-found evbuffer_ptr must return -1 safely */
+	ptr = evbuffer_search(buf, "not-in-buffer", 13, NULL);
+	tt_int_op(ptr.pos, ==, -1);
+	tt_int_op(-1, ==, evbuffer_copyout_from(buf, &ptr, tmp, 10));
+
+	memset(&ptr, 0, sizeof(ptr));
+	tt_int_op(-1, ==, evbuffer_copyout_from(buf, &ptr, tmp, 10));
+
+	ptr.pos = 300;
+	tt_int_op(-1, ==, evbuffer_copyout_from(buf, &ptr, tmp, 10));
+
+	/* Valid pointer at the exact end of the buffer copies 0 bytes */
+	tt_int_op(0, ==, evbuffer_ptr_set(buf, &ptr, 206, EVBUFFER_PTR_SET));
+	tt_int_op(0, ==, evbuffer_copyout_from(buf, &ptr, tmp, 10));
+
 end:
 	if (buf)
 		evbuffer_free(buf);
