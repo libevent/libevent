@@ -3394,6 +3394,134 @@ end:
 	{ #name, run_legacy_test_fn, flags|TT_LEGACY, &legacy_setup,   \
 		    dns_##name }
 
+
+struct cname_leak_srv_ctx {
+	int mode;
+	struct event *ev;
+};
+
+static void
+cname_leak_srv_cb(evutil_socket_t fd, short what, void *arg)
+{
+	struct cname_leak_srv_ctx *ctx = arg;
+	unsigned char qbuf[512];
+	struct sockaddr_storage ss;
+	ev_socklen_t slen = sizeof(ss);
+	ev_ssize_t n;
+	unsigned char rpkt[256];
+	int rlen = 0;
+	(void)what;
+
+	n = recvfrom(fd, (char *)qbuf, sizeof(qbuf), 0, (struct sockaddr *)&ss, &slen);
+	if (n < 12)
+		return;
+
+	if (ctx->mode == 0) {
+		/* Two CNAME records + A record: a.com -> b.com -> c.com -> 1.2.3.4 */
+		static const unsigned char body[] = {
+			0x00, 0x00, 0x81, 0x80, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+			1, 'a', 3, 'c', 'o', 'm', 0, 0x00, 0x01, 0x00, 0x01,
+			1, 'a', 3, 'c', 'o', 'm', 0, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c,
+			0x00, 0x07, 1, 'b', 3, 'c', 'o', 'm', 0,
+			1, 'b', 3, 'c', 'o', 'm', 0, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c,
+			0x00, 0x07, 1, 'c', 3, 'c', 'o', 'm', 0,
+			1, 'c', 3, 'c', 'o', 'm', 0, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c,
+			0x00, 0x04, 1, 2, 3, 4
+		};
+		memcpy(rpkt, body, sizeof(body));
+		rlen = (int)sizeof(body);
+	} else if (ctx->mode == 1) {
+		/* CNAME-only reply (no A record -> DNS_ERR_NODATA) */
+		static const unsigned char body[] = {
+			0x00, 0x00, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+			1, 'a', 3, 'c', 'o', 'm', 0, 0x00, 0x01, 0x00, 0x01,
+			1, 'a', 3, 'c', 'o', 'm', 0, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c,
+			0x00, 0x07, 1, 'b', 3, 'c', 'o', 'm', 0
+		};
+		memcpy(rpkt, body, sizeof(body));
+		rlen = (int)sizeof(body);
+	} else {
+		/* CNAME followed by truncated second answer -> triggers goto err */
+		static const unsigned char body[] = {
+			0x00, 0x00, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+			1, 'a', 3, 'c', 'o', 'm', 0, 0x00, 0x01, 0x00, 0x01,
+			1, 'a', 3, 'c', 'o', 'm', 0, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c,
+			0x00, 0x07, 1, 'd', 3, 'c', 'o', 'm', 0,
+			1, 'x'
+		};
+		memcpy(rpkt, body, sizeof(body));
+		rlen = (int)sizeof(body);
+	}
+	rpkt[0] = qbuf[0];
+	rpkt[1] = qbuf[1];
+	(void)sendto(fd, (const char *)rpkt, rlen, 0, (struct sockaddr *)&ss, slen);
+}
+
+static void
+dns_reply_cname_leak_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct event_base *base = data->base;
+	struct evdns_base *dns = NULL;
+	evutil_socket_t sock = -1;
+	struct sockaddr_in sin;
+	ev_socklen_t slen = sizeof(sin);
+	struct cname_leak_srv_ctx ctx;
+	char ns_addr[64];
+	struct generic_dns_callback_result res;
+	int mode;
+
+	memset(&ctx, 0, sizeof(ctx));
+	sock = socket(AF_INET, SOCK_DGRAM, 0);
+	tt_assert(sock >= 0);
+	evutil_make_socket_nonblocking(sock);
+
+	memset(&sin, 0, sizeof(sin));
+	sin.sin_family = AF_INET;
+	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	sin.sin_port = 0;
+	tt_int_op(bind(sock, (struct sockaddr *)&sin, sizeof(sin)), ==, 0);
+	tt_int_op(getsockname(sock, (struct sockaddr *)&sin, &slen), ==, 0);
+
+	ctx.ev = event_new(base, sock, EV_READ|EV_PERSIST, cname_leak_srv_cb, &ctx);
+	tt_assert(ctx.ev);
+	tt_int_op(event_add(ctx.ev, NULL), ==, 0);
+
+	dns = evdns_base_new(base, 0);
+	tt_assert(dns);
+	tt_int_op(evdns_base_set_option(dns, "randomize-case:", "0"), ==, 0);
+	evutil_snprintf(ns_addr, sizeof(ns_addr), "127.0.0.1:%d", (int)ntohs(sin.sin_port));
+	tt_int_op(evdns_base_nameserver_ip_add(dns, ns_addr), ==, 0);
+
+	for (mode = 0; mode < 3; ++mode) {
+		ctx.mode = mode;
+		memset(&res, 0, sizeof(res));
+		n_replies_left = (mode == 0) ? 2 : 1;
+		exit_base = base;
+		tt_assert(evdns_base_resolve_ipv4(dns, "a.com",
+		    DNS_QUERY_NO_SEARCH | DNS_CNAME_CALLBACK,
+		    generic_dns_callback, &res));
+		event_base_dispatch(base);
+		if (mode == 0) {
+			tt_int_op(res.result, ==, DNS_ERR_NONE);
+			tt_int_op(res.type, ==, DNS_CNAME);
+			tt_str_op(res.addrs, ==, "c.com");
+		} else if (mode == 1) {
+			tt_int_op(res.result, ==, DNS_ERR_NODATA);
+		} else {
+			tt_int_op(res.result, ==, DNS_ERR_UNKNOWN);
+		}
+	}
+
+end:
+	if (ctx.ev)
+		event_free(ctx.ev);
+	if (dns)
+		evdns_base_free(dns, 0);
+	if (sock >= 0)
+		evutil_closesocket(sock);
+}
+
 struct testcase_t dns_testcases[] = {
 	DNS_LEGACY(server, TT_FORK|TT_NEED_BASE),
 	DNS_LEGACY(gethostbyname, TT_FORK|TT_NEED_BASE|TT_NEED_DNS|TT_OFF_BY_DEFAULT),
@@ -3496,6 +3624,8 @@ struct testcase_t dns_testcases[] = {
 	  TT_FORK|TT_NEED_BASE|TT_NO_LOGS, &basic_setup, NULL },
 	{ "edns", test_edns,
 	  TT_FORK|TT_NEED_BASE, &basic_setup, NULL },
+	{ "reply_cname_leak", dns_reply_cname_leak_test,
+	  TT_FORK|TT_NEED_BASE|TT_NO_LOGS, &basic_setup, NULL },
 
 	END_OF_TESTCASES
 };
