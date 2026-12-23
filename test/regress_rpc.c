@@ -926,6 +926,112 @@ end:
 }
 
 
+static int output_hook_terminate_cb_called = 0;
+
+static void
+rpc_unstarted_cb(struct evrpc_status *status,
+    struct msg *msg, struct kill *kill, void *arg)
+{
+	(void)msg;
+	(void)kill;
+	if (status->error == EVRPC_STATUS_ERR_UNSTARTED)
+		output_hook_terminate_cb_called++;
+	if (arg != NULL)
+		event_loopexit(NULL);
+}
+
+static int
+rpc_hook_terminate_now(void *ctx, struct evhttp_request *req,
+    struct evbuffer *evbuf, void *arg)
+{
+	(void)ctx;
+	(void)req;
+	(void)evbuf;
+	(void)arg;
+	return EVRPC_TERMINATE;
+}
+
+static void
+rpc_hook_pause_terminate_cb(evutil_socket_t fd, short what, void *arg)
+{
+	struct rpc_hook_ctx_ *ctx = arg;
+	(void)fd;
+	(void)what;
+	evrpc_resume_request(ctx->vbase, ctx->ctx, EVRPC_TERMINATE);
+	free(arg);
+}
+
+static int
+rpc_hook_pause_then_terminate(void *ctx, struct evhttp_request *req,
+    struct evbuffer *evbuf, void *arg)
+{
+	struct rpc_hook_ctx_ *tmp = malloc(sizeof(*tmp));
+	struct timeval tv;
+	(void)req;
+	(void)evbuf;
+
+	assert(tmp != NULL);
+	tmp->vbase = arg;
+	tmp->ctx = ctx;
+
+	memset(&tv, 0, sizeof(tv));
+	event_once(-1, EV_TIMEOUT, rpc_hook_pause_terminate_cb, tmp, &tv);
+	return EVRPC_PAUSE;
+}
+
+static void
+rpc_client_output_hook_terminate(void)
+{
+	ev_uint16_t port;
+	struct evhttp *http = NULL;
+	struct evrpc_base *base = NULL;
+	struct evrpc_pool *pool = NULL;
+	struct msg *msg = NULL;
+	struct kill *kill = NULL;
+	void *hook = NULL;
+	int exit_loop = 1;
+
+	rpc_setup(&http, &port, &base);
+	pool = rpc_pool_with_connection(port);
+	tt_assert(pool);
+
+	msg = msg_new();
+	tt_assert(msg);
+	EVTAG_ASSIGN(msg, from_name, "niels");
+	EVTAG_ASSIGN(msg, to_name, "tester");
+	kill = kill_new();
+	tt_assert(kill);
+
+	/* Case 1: synchronous EVRPC_TERMINATE in evrpc_schedule_request() */
+	hook = evrpc_add_hook(pool, EVRPC_OUTPUT, rpc_hook_terminate_now, NULL);
+	tt_assert(hook);
+	output_hook_terminate_cb_called = 0;
+	EVRPC_MAKE_REQUEST(Message, pool, msg, kill, rpc_unstarted_cb, NULL);
+	tt_int_op(output_hook_terminate_cb_called, ==, 1);
+	tt_assert(evrpc_remove_hook(pool, EVRPC_OUTPUT, hook));
+	hook = NULL;
+
+	/* Case 2: paused then resumed with EVRPC_TERMINATE in evrpc_schedule_request_closure() */
+	hook = evrpc_add_hook(pool, EVRPC_OUTPUT, rpc_hook_pause_then_terminate, pool);
+	tt_assert(hook);
+	EVRPC_MAKE_REQUEST(Message, pool, msg, kill, rpc_unstarted_cb, &exit_loop);
+	event_dispatch();
+	tt_int_op(output_hook_terminate_cb_called, ==, 2);
+	test_ok = 1;
+
+end:
+	if (base)
+		rpc_teardown(base);
+	if (msg)
+		msg_free(msg);
+	if (kill)
+		kill_free(kill);
+	if (pool)
+		evrpc_pool_free(pool);
+	if (http)
+		evhttp_free(http);
+}
+
 #define RPC_LEGACY(name)						\
 	{ #name, run_legacy_test_fn, TT_FORK|TT_NEED_BASE|TT_LEGACY,	\
 		    &legacy_setup,					\
@@ -947,6 +1053,7 @@ struct testcase_t rpc_testcases[] = {
 	RPC_LEGACY(invalid_type),
 	RPC_LEGACY(client_timeout),
 	RPC_LEGACY(test),
+	RPC_LEGACY(client_output_hook_terminate),
 
 	END_OF_TESTCASES,
 };
