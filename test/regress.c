@@ -3038,6 +3038,90 @@ end:
 	;
 }
 
+#if !defined(EVENT__DISABLE_THREAD_SUPPORT) && !defined(EVENT__DISABLE_MM_REPLACEMENT)
+static int once_lock_depth;
+
+static void *
+once_lock_alloc(unsigned locktype)
+{
+	(void)locktype;
+	return malloc(1);
+}
+
+static void
+once_lock_free(void *lock, unsigned locktype)
+{
+	(void)locktype;
+	free(lock);
+}
+
+static int
+once_lock_lock(unsigned mode, void *lock)
+{
+	(void)mode;
+	(void)lock;
+	++once_lock_depth;
+	return 0;
+}
+
+static int
+once_lock_unlock(unsigned mode, void *lock)
+{
+	(void)mode;
+	(void)lock;
+	--once_lock_depth;
+	return 0;
+}
+
+static void *
+once_fail_realloc(void *ptr, size_t sz)
+{
+	(void)ptr;
+	(void)sz;
+	return NULL;
+}
+
+static void
+test_event_once_error_unlock(void *ptr)
+{
+	struct evthread_lock_callbacks cbs = {
+		EVTHREAD_LOCK_API_VERSION,
+		EVTHREAD_LOCKTYPE_RECURSIVE,
+		once_lock_alloc,
+		once_lock_free,
+		once_lock_lock,
+		once_lock_unlock
+	};
+	struct event_base *base = NULL;
+	struct timeval tv;
+	int r, depth_before;
+
+	(void)ptr;
+	once_lock_depth = 0;
+	tt_int_op(evthread_set_lock_callbacks(&cbs), ==, 0);
+
+	base = event_base_new();
+	tt_assert(base);
+
+	tv.tv_sec = 10;
+	tv.tv_usec = 0;
+	depth_before = once_lock_depth;
+
+	/* Force min_heap_reserve_() in event_add_nolock_() to fail. */
+	event_set_mem_functions(malloc, once_fail_realloc, free);
+	r = event_base_once(base, -1, EV_TIMEOUT,
+	    timeout_called_once_cb, NULL, &tv);
+	event_set_mem_functions(malloc, realloc, free);
+
+	tt_int_op(r, ==, -1);
+	tt_int_op(once_lock_depth, ==, depth_before);
+end:
+	if (base)
+		event_base_free(base);
+	libevent_global_shutdown();
+}
+#endif
+
 static void
 test_event_pending(void *ptr)
 {
@@ -3739,6 +3823,10 @@ struct testcase_t main_testcases[] = {
 	LEGACY(want_only_once, TT_ISOLATED),
 	{ "event_once", test_event_once, TT_ISOLATED, &basic_setup, NULL },
 	{ "event_once_never", test_event_once_never, TT_ISOLATED, &basic_setup, NULL },
+#if !defined(EVENT__DISABLE_THREAD_SUPPORT) && !defined(EVENT__DISABLE_MM_REPLACEMENT)
+	{ "event_once_error_unlock", test_event_once_error_unlock,
+	  TT_FORK, NULL, NULL },
+#endif
 	{ "event_pending", test_event_pending, TT_ISOLATED, &basic_setup,
 	  NULL },
 	{ "event_closed_fd_poll", test_event_closed_fd_poll, TT_ISOLATED, &basic_setup,
