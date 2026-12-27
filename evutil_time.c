@@ -164,8 +164,10 @@ evutil_usleep_(const struct timeval *tv)
 #elif defined(EVENT__HAVE_NANOSLEEP)
 	{
 		struct timespec ts;
-		ts.tv_sec = tv->tv_sec;
-		ts.tv_nsec = tv->tv_usec*1000;
+		if (tv->tv_sec < 0 || tv->tv_usec < 0)
+			return;
+		ts.tv_sec = tv->tv_sec + (tv->tv_usec / 1000000);
+		ts.tv_nsec = (tv->tv_usec % 1000000) * 1000;
 		nanosleep(&ts, NULL);
 	}
 #elif defined(EVENT__HAVE_USLEEP)
