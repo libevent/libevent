@@ -3390,6 +3390,145 @@ end:
 		evutil_closesocket(udp_sock);
 }
 
+/* Build a minimal DNS answer for the query in 'query', echoing its question
+ * section verbatim so that the 0x20 case randomization still matches. */
+static size_t
+dns_build_a_answer(const unsigned char *query, size_t query_len,
+    unsigned char *out, size_t out_len, ev_uint32_t addr)
+{
+	size_t qname_len = 0, qsection, total;
+	ev_uint32_t net_addr;
+	unsigned char *p;
+
+	while (12 + qname_len < query_len && query[12 + qname_len] != 0)
+		qname_len += query[12 + qname_len] + 1u;
+	++qname_len; /* the label terminator */
+	qsection = qname_len + 4; /* qtype and qclass */
+	total = 12 + qsection + 16;
+	if (12 + qsection > query_len || total > out_len)
+		return 0;
+
+	memcpy(out, query, 12 + qsection);
+	out[2] = 0x81; /* QR, RD */
+	out[3] = 0x80; /* RA, RCODE=0 */
+	out[6] = 0; out[7] = 1; /* one answer */
+	out[8] = 0; out[9] = 0; /* no authority records */
+	out[10] = 0; out[11] = 0; /* no additional records */
+
+	p = out + 12 + qsection;
+	*p++ = 0xc0; *p++ = 0x0c; /* name: pointer to the question */
+	*p++ = 0; *p++ = 1; /* type A */
+	*p++ = 0; *p++ = 1; /* class IN */
+	*p++ = 0; *p++ = 0; *p++ = 0; *p++ = 60; /* ttl */
+	*p++ = 0; *p++ = 4; /* rdlength */
+	net_addr = htonl(addr);
+	memcpy(p, &net_addr, 4);
+
+	return total;
+}
+
+static evutil_socket_t dns_spoof_sock = -1;
+
+/* Stands in for the nameserver: answers every query twice, first with a
+ * forged address sent from another port on 127.0.0.1, then with the real
+ * one from the port the query was actually sent to. */
+static void
+dns_wrong_port_server_cb(evutil_socket_t fd, short what, void *arg)
+{
+	unsigned char query[512], answer[512];
+	struct sockaddr_storage from;
+	ev_socklen_t fromlen = sizeof(from);
+	size_t answer_len;
+	int n;
+
+	n = recvfrom(fd, (char *)query, sizeof(query), 0,
+	    (struct sockaddr *)&from, &fromlen);
+	if (n <= 0)
+		return;
+
+	answer_len = dns_build_a_answer(query, n, answer, sizeof(answer),
+	    0x06060606);
+	if (answer_len)
+		(void)sendto(dns_spoof_sock, (char *)answer, answer_len, 0,
+		    (struct sockaddr *)&from, fromlen);
+
+	answer_len = dns_build_a_answer(query, n, answer, sizeof(answer),
+	    0x01020304);
+	if (answer_len)
+		(void)sendto(fd, (char *)answer, answer_len, 0,
+		    (struct sockaddr *)&from, fromlen);
+}
+
+static void
+dns_reply_from_wrong_port_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct event_base *base = data->base;
+	struct evdns_base *dns = NULL;
+	struct event *ns_event = NULL;
+	evutil_socket_t ns_sock = -1;
+	struct sockaddr_in sin;
+	struct generic_dns_callback_result r;
+	char buf[64];
+	int portnum;
+
+	memset(&r, 0, sizeof(r));
+	memset(&sin, 0, sizeof(sin));
+	sin.sin_family = AF_INET;
+	sin.sin_addr.s_addr = htonl(0x7f000001UL);
+	sin.sin_port = 0; /* kernel picks */
+
+	ns_sock = socket(AF_INET, SOCK_DGRAM, 0);
+	tt_assert(ns_sock >= 0);
+	evutil_make_socket_nonblocking(ns_sock);
+	if (bind(ns_sock, (struct sockaddr *)&sin, sizeof(sin)) < 0)
+		tt_abort_perror("bind");
+	portnum = regress_get_socket_port(ns_sock);
+	tt_int_op(portnum, >, 0);
+
+	dns_spoof_sock = socket(AF_INET, SOCK_DGRAM, 0);
+	tt_assert(dns_spoof_sock >= 0);
+	if (bind(dns_spoof_sock, (struct sockaddr *)&sin, sizeof(sin)) < 0)
+		tt_abort_perror("bind");
+	tt_int_op(regress_get_socket_port(dns_spoof_sock), !=, portnum);
+
+	ns_event = event_new(base, ns_sock, EV_READ | EV_PERSIST,
+	    dns_wrong_port_server_cb, NULL);
+	tt_assert(ns_event);
+	tt_int_op(event_add(ns_event, NULL), ==, 0);
+
+	evutil_snprintf(buf, sizeof(buf), "127.0.0.1:%d", portnum);
+	dns = evdns_base_new(base, 0);
+	tt_assert(dns);
+	tt_assert(!evdns_base_nameserver_ip_add(dns, buf));
+
+	n_replies_left = 1;
+	exit_base = base;
+	evdns_base_resolve_ipv4(dns, "spoofed.example.com",
+	    DNS_QUERY_NO_SEARCH, generic_dns_callback, &r);
+
+	event_base_dispatch(base);
+
+	tt_int_op(r.result, ==, DNS_ERR_NONE);
+	tt_int_op(r.type, ==, DNS_IPv4_A);
+	tt_int_op(r.count, ==, 1);
+	tt_int_op(((ev_uint32_t *)r.addrs)[0], ==, htonl(0x01020304));
+
+end:
+	if (ns_event) {
+		event_del(ns_event);
+		event_free(ns_event);
+	}
+	if (dns)
+		evdns_base_free(dns, 0);
+	if (ns_sock >= 0)
+		evutil_closesocket(ns_sock);
+	if (dns_spoof_sock >= 0) {
+		evutil_closesocket(dns_spoof_sock);
+		dns_spoof_sock = -1;
+	}
+}
+
 #define DNS_LEGACY(name, flags)					       \
 	{ #name, run_legacy_test_fn, flags|TT_LEGACY, &legacy_setup,   \
 		    dns_##name }
@@ -3487,6 +3626,9 @@ struct testcase_t dns_testcases[] = {
 	  TT_FORK | TT_NEED_BASE | TT_RETRIABLE | TT_NO_LOGS, &basic_setup, NULL },
 	{ "tcp_servfail", test_tcp_servfail,
 	  TT_FORK | TT_NEED_BASE | TT_RETRIABLE | TT_NO_LOGS, &basic_setup, NULL },
+
+	{ "reply_from_wrong_port", dns_reply_from_wrong_port_test,
+	  TT_FORK|TT_NEED_BASE|TT_NO_LOGS, &basic_setup, NULL },
 
 	{ "set_SO_RCVBUF_SO_SNDBUF", test_set_so_rcvbuf_so_sndbuf,
 	  TT_FORK|TT_NEED_BASE, &basic_setup, NULL },

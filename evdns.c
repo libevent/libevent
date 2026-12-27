@@ -1688,8 +1688,11 @@ nameserver_read(struct nameserver *ns) {
 			    evutil_socket_error_to_string(err), err);
 			goto done;
 		}
+		/* The reply must come from the address *and* the port the
+		 * query was sent to (RFC 5452 section 9.1).  The socket is
+		 * not connected, so nothing below us filters the source. */
 		if (evutil_sockaddr_cmp((struct sockaddr*)&ss,
-			(struct sockaddr*)&ns->address, 0)) {
+			(struct sockaddr*)&ns->address, 1)) {
 			log(EVDNS_LOG_WARN, "Address mismatch on received "
 			    "DNS packet.  Apparent source was %s",
 			    evutil_format_sockaddr_port_(
