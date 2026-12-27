@@ -1334,6 +1334,118 @@ http_allowed_methods_test(void *arg)
 		evutil_closesocket(fd4);
 }
 
+static char connect_authority_status[64];
+static char connect_authority_uri[128];
+static char connect_authority_host[128];
+
+static void
+http_connect_authority_cb(struct evhttp_request *req, void *arg)
+{
+	const struct evhttp_uri *uri = evhttp_request_get_evhttp_uri(req);
+	const char *s = evhttp_request_get_uri(req);
+
+	evutil_snprintf(connect_authority_uri, sizeof(connect_authority_uri),
+	    "%s", s ? s : "");
+	s = uri ? evhttp_uri_get_host(uri) : NULL;
+	evutil_snprintf(connect_authority_host, sizeof(connect_authority_host),
+	    "%s", s ? s : "");
+
+	evhttp_send_reply(req, HTTP_OK, "OK", NULL);
+}
+
+static void
+http_connect_authority_readcb(struct bufferevent *bev, void *arg)
+{
+	char *line = evbuffer_readln(bufferevent_get_input(bev), NULL,
+	    EVBUFFER_EOL_CRLF);
+
+	if (line == NULL)
+		return;
+	evutil_snprintf(connect_authority_status,
+	    sizeof(connect_authority_status), "%s", line);
+	free(line);
+	event_base_loopexit(arg, NULL);
+}
+
+static void
+http_connect_authority_errorcb(struct bufferevent *bev, short what, void *arg)
+{
+	event_base_loopexit(arg, NULL);
+}
+
+/* Send one CONNECT request with the given request-target and record the
+ * status line it is answered with. */
+static void
+http_connect_authority_send(struct basic_test_data *data, ev_uint16_t port,
+    const char *target)
+{
+	struct bufferevent *bev = NULL;
+	evutil_socket_t fd;
+	char request[256];
+
+	connect_authority_status[0] = '\0';
+	connect_authority_uri[0] = '\0';
+	connect_authority_host[0] = '\0';
+
+	fd = http_connect("127.0.0.1", port);
+	tt_assert(fd != EVUTIL_INVALID_SOCKET);
+
+	bev = bufferevent_socket_new(data->base, fd, BEV_OPT_CLOSE_ON_FREE);
+	tt_assert(bev);
+	bufferevent_setcb(bev, http_connect_authority_readcb, NULL,
+	    http_connect_authority_errorcb, data->base);
+	bufferevent_enable(bev, EV_READ|EV_WRITE);
+
+	evutil_snprintf(request, sizeof(request),
+	    "CONNECT %s HTTP/1.1\r\n"
+	    "Host: proxy\r\n"
+	    "\r\n", target);
+	bufferevent_write(bev, request, strlen(request));
+
+	event_base_dispatch(data->base);
+
+end:
+	if (bev)
+		bufferevent_free(bev);
+}
+
+static void
+http_connect_authority_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	ev_uint16_t port = 0;
+	struct evhttp *http = http_setup_gencb(&port, data->base, 0,
+	    http_connect_authority_cb, NULL);
+
+	tt_assert(http);
+	evhttp_set_allowed_methods(http, EVHTTP_REQ_CONNECT);
+
+	/* A userinfo component is not part of an authority-form target. It used
+	 * to be accepted, with the host taken from after the '@' while the
+	 * request URI was truncated in place to the part before it. */
+	http_connect_authority_send(data, port,
+	    "allowed.example.com@evil.example.com:443");
+	tt_str_op(connect_authority_status, ==, "HTTP/1.1 400 Bad Request");
+	tt_str_op(connect_authority_host, ==, "");
+
+	/* Neither does anything follow the authority: the host used to be the
+	 * part before the '/' while the request URI kept the whole target. */
+	http_connect_authority_send(data, port,
+	    "allowed.example.com/@evil.example.com:443");
+	tt_str_op(connect_authority_status, ==, "HTTP/1.1 400 Bad Request");
+	tt_str_op(connect_authority_host, ==, "");
+
+	/* A well-formed target is unaffected. */
+	http_connect_authority_send(data, port, "allowed.example.com:443");
+	tt_str_op(connect_authority_status, ==, "HTTP/1.1 200 OK");
+	tt_str_op(connect_authority_uri, ==, "allowed.example.com:443");
+	tt_str_op(connect_authority_host, ==, "allowed.example.com");
+
+end:
+	if (http)
+		evhttp_free(http);
+}
+
 static void http_request_no_action_done(struct evhttp_request *, void *);
 static void http_request_done(struct evhttp_request *, void *);
 static void http_request_empty_done(struct evhttp_request *, void *);
@@ -6205,6 +6317,7 @@ struct testcase_t http_testcases[] = {
 	HTTP(move),
 	HTTP(custom),
 	HTTP(allowed_methods),
+	HTTP(connect_authority),
 	HTTP(failure),
 	HTTP(connection),
 	HTTP(persist_connection),
