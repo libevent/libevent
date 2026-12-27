@@ -197,8 +197,9 @@ evutil_date_rfc1123(char *date, const size_t datelen, const struct tm *tm)
 	/* If `tm` is null, set system's current time. */
 	if (tm == NULL) {
 #if !defined(_WIN32)
-		gmtime_r(&t, &sys);
-		tm = &sys;
+		tm = gmtime_r(&t, &sys);
+		if (tm == NULL)
+			return -1;
 		/** detect _gmtime64()/_gmtime64_s() */
 #elif defined(EVENT__HAVE__GMTIME64_S)
 		errno_t err;
@@ -213,6 +214,12 @@ evutil_date_rfc1123(char *date, const size_t datelen, const struct tm *tm)
 #else
 		tm = gmtime(&t);
 #endif
+	}
+
+	if (tm == NULL ||
+	    tm->tm_wday < 0 || tm->tm_wday >= 7 ||
+	    tm->tm_mon < 0 || tm->tm_mon >= 12) {
+		return -1;
 	}
 
 	return evutil_snprintf(
