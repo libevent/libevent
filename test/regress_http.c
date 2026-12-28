@@ -4837,11 +4837,8 @@ http_multi_line_header_test(void *arg)
 	    "GET /test HTTP/1.1\r\n"
 	    "Host: somehost\r\n"
 	    "Connection: close\r\n"
-	    "X-Multi-Extra-WS:  libevent  \r\n"
-	    "\t\t\t2.1 \r\n"
-	    "X-Multi:  aaaaaaaa\r\n"
-	    " a\r\n"
-	    "\tEND\r\n"
+	    "X-Multi-Extra-WS:  libevent 2.1 \r\n"
+	    "X-Multi:  aaaaaaaa a END\r\n"
 	    "X-Last: last\r\n"
 	    "\r\n";
 
@@ -4860,6 +4857,54 @@ http_multi_line_header_test(void *arg)
 		evutil_closesocket(fd);
 	if (http)
 		evhttp_free(http);
+}
+
+static void
+http_obs_fold_test(void *arg)
+{
+	struct evhttp_request *req = NULL;
+	struct evbuffer *buf = NULL;
+	(void) arg;
+
+	/* A continuation line (obs-fold) must be rejected, whether it
+	 * starts with SP or HTAB, instead of being merged into the
+	 * previous header value. */
+	buf = evbuffer_new();
+	tt_ptr_op(buf, !=, NULL);
+	evbuffer_add_printf(buf, "X-Test: a\r\n b\r\n\r\n");
+	req = evhttp_request_new(NULL, NULL);
+	tt_ptr_op(req, !=, NULL);
+	tt_int_op(evhttp_parse_headers_(req, buf), ==, DATA_CORRUPTED);
+	evhttp_request_free(req);
+	req = NULL;
+	evbuffer_free(buf);
+	buf = NULL;
+
+	buf = evbuffer_new();
+	tt_ptr_op(buf, !=, NULL);
+	evbuffer_add_printf(buf, "X-Test: a\r\n\tb\r\n\r\n");
+	req = evhttp_request_new(NULL, NULL);
+	tt_ptr_op(req, !=, NULL);
+	tt_int_op(evhttp_parse_headers_(req, buf), ==, DATA_CORRUPTED);
+	evhttp_request_free(req);
+	req = NULL;
+	evbuffer_free(buf);
+	buf = NULL;
+
+	/* Ordinary headers still parse. */
+	buf = evbuffer_new();
+	tt_ptr_op(buf, !=, NULL);
+	evbuffer_add_printf(buf, "X-Test: a b\r\nX-Last: last\r\n\r\n");
+	req = evhttp_request_new(NULL, NULL);
+	tt_ptr_op(req, !=, NULL);
+	tt_int_op(evhttp_parse_headers_(req, buf), ==, ALL_DATA_READ);
+	tt_str_op(evhttp_find_header(
+	    evhttp_request_get_input_headers(req), "X-Test"), ==, "a b");
+ end:
+	if (req)
+		evhttp_request_free(req);
+	if (buf)
+		evbuffer_free(buf);
 }
 
 static void
@@ -6225,6 +6270,7 @@ struct testcase_t http_testcases[] = {
 	HTTP(highport),
 	HTTP(dispatcher),
 	HTTP(multi_line_header),
+	{ "obs_fold", http_obs_fold_test, 0, NULL, NULL },
 	HTTP(is_chunked),
 	HTTP(check_transfer_encoding),
 	HTTP(negative_content_length),

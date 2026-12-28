@@ -2266,36 +2266,6 @@ evhttp_parse_firstline_(struct evhttp_request *req, struct evbuffer *buffer)
 	return (status);
 }
 
-static int
-evhttp_append_to_last_header(struct evkeyvalq *headers, char *line)
-{
-	struct evkeyval *header = TAILQ_LAST(headers, evkeyvalq);
-	char *newval;
-	size_t old_len, line_len;
-
-	if (header == NULL)
-		return (-1);
-
-	old_len = strlen(header->value);
-
-	/* Strip space from start and end of line. */
-	while (*line == ' ' || *line == '\t')
-		++line;
-	evutil_rtrim_lws_(line);
-
-	line_len = strlen(line);
-
-	newval = mm_realloc(header->value, old_len + line_len + 2);
-	if (newval == NULL)
-		return (-1);
-
-	newval[old_len] = ' ';
-	memcpy(newval + old_len + 1, line, line_len + 1);
-	header->value = newval;
-
-	return (0);
-}
-
 /* As `evhttp_parse_headers_`, but put any headers we find into `headers`. */
 static enum message_read_status
 evhttp_parse_headers_impl_(
@@ -2326,13 +2296,14 @@ evhttp_parse_headers_impl_(
 			break;
 		}
 
-		/* Check if this is a continuation line */
-		if (*line == ' ' || *line == '\t') {
-			if (evhttp_append_to_last_header(headers, line) == -1)
-				goto error;
-			mm_free(line);
-			continue;
-		}
+		/* Reject obs-fold continuation lines (RFC 9112 Section 5.2
+		 * allows a server to reject them with 400).  Merging them
+		 * into the previous header value copied the whole value for
+		 * every line, so a header split into many small continuation
+		 * lines cost quadratic time in its size, and the default
+		 * max_headers_size is unlimited. */
+		if (*line == ' ' || *line == '\t')
+			goto error;
 
 		/* Processing of header lines */
 		svalue = line;
