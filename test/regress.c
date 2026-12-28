@@ -3094,6 +3094,114 @@ dfd_cb(evutil_socket_t fd, short e, void *data)
 	*(int*)data = (int)e;
 }
 
+/*
+ * Regression for libevent#1946: when the peer closes with close() while the
+ * local send buffer still has data, Linux reports EPOLLERR|EPOLLRDHUP.  The
+ * epoll backend must still deliver EV_CLOSED.
+ */
+static void
+issue_1946_closed_cb(evutil_socket_t fd, short what, void *ptr)
+{
+	short *got = ptr;
+	if (what & EV_CLOSED)
+		*got = 1;
+}
+
+static void
+test_issue_1946_closed_peer_close_err_rdhup(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct event_config *cfg = NULL;
+	struct event_base *base = NULL;
+	struct event *ev = NULL;
+	struct timeval tv;
+	short got_closed = 0;
+	char buf[8192];
+
+#ifndef EVENT__HAVE_EPOLL
+	tt_skip();
+#endif
+
+	if (!(event_base_get_features(data->base) & EV_FEATURE_EARLY_CLOSE))
+		tt_skip();
+	if (!(event_base_get_features(data->base) & EV_FEATURE_ET))
+		tt_skip();
+	if (strcmp(event_base_get_method(data->base), "epoll (with changelist)") &&
+	    strncmp(event_base_get_method(data->base), "epoll", 5))
+		tt_skip();
+
+	cfg = event_config_new();
+	tt_assert(cfg);
+	tt_assert(!event_config_set_flag(cfg, EVENT_BASE_FLAG_EPOLL_USE_CHANGELIST));
+	tt_assert(!event_config_require_features(cfg,
+	    EV_FEATURE_ET | EV_FEATURE_EARLY_CLOSE));
+	base = event_base_new_with_config(cfg);
+	event_config_free(cfg);
+	cfg = NULL;
+	tt_assert(base);
+
+	/* Fill the write side so peer close() yields ERR|RDHUP on Linux. */
+	while (write(data->pair[1], buf, sizeof(buf)) > 0)
+		;
+
+	ev = event_new(base, data->pair[1], EV_CLOSED|EV_ET,
+	    issue_1946_closed_cb, &got_closed);
+	tt_assert(ev);
+	tt_assert(!event_add(ev, NULL));
+
+	tt_assert(!evutil_closesocket(data->pair[0]));
+	data->pair[0] = -1;
+
+	tv.tv_sec = 1;
+	tv.tv_usec = 0;
+	tt_assert(!event_base_loopexit(base, &tv));
+	event_base_loop(base, 0);
+
+	tt_int_op(got_closed, ==, 1);
+
+end:
+	if (ev)
+		event_free(ev);
+	if (base)
+		event_base_free(base);
+}
+
+/*
+ * Closing a monitored fd with close() removes it from epoll without
+ * reporting EPOLLRDHUP; EV_CLOSED cannot be delivered.  shutdown() works.
+ */
+static void
+test_issue_1946_closed_local_close(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct event *ev = NULL;
+	struct timeval tv;
+	short got_closed = 0;
+
+	if (!(event_base_get_features(data->base) & EV_FEATURE_EARLY_CLOSE))
+		tt_skip();
+
+	ev = event_new(data->base, data->pair[0], EV_CLOSED,
+	    issue_1946_closed_cb, &got_closed);
+	tt_assert(ev);
+	tt_assert(!event_add(ev, NULL));
+
+	tt_assert(!evutil_closesocket(data->pair[0]));
+	data->pair[0] = -1;
+
+	tv.tv_sec = 0;
+	tv.tv_usec = 200000;
+	tt_assert(!event_base_loopexit(data->base, &tv));
+	event_base_loop(data->base, 0);
+
+	/* Kernel removes locally-closed fds from epoll without an event. */
+	tt_int_op(got_closed, ==, 0);
+
+end:
+	if (ev)
+		event_free(ev);
+}
+
 static void
 test_event_closed_fd_poll(void *arg)
 {
@@ -3727,6 +3835,11 @@ struct testcase_t main_testcases[] = {
 	{ "simpleclose_shutdown_persist_et", test_simpleclose,
 	  TT_FORK|TT_NEED_SOCKETPAIR|TT_NEED_BASE,
 	  &basic_setup, (void *)"shutdown_persist_ET" },
+	{ "issue_1946_closed_peer_close_err_rdhup",
+	  test_issue_1946_closed_peer_close_err_rdhup,
+	  TT_FORK|TT_NEED_SOCKETPAIR|TT_NEED_BASE, &basic_setup, NULL },
+	{ "issue_1946_closed_local_close", test_issue_1946_closed_local_close,
+	  TT_FORK|TT_NEED_SOCKETPAIR|TT_NEED_BASE, &basic_setup, NULL },
 	LEGACY(multiple, TT_ISOLATED),
 	LEGACY(persistent, TT_ISOLATED),
 	LEGACY(combined, TT_ISOLATED),
