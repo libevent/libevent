@@ -681,3 +681,189 @@ end:
 		bufferevent_free(bev);
 }
 
+static const size_t ws_unmask_test_lengths[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+	11, 12, 15, 16, 23, 24, 31, 32, 33, 35, 36, 39, 40, 47, 63, 64, 65, 125,
+	126, 127, 128, 131, 4097, 65537};
+
+#define WS_UNMASK_TEST_COUNT \
+	(sizeof(ws_unmask_test_lengths) / sizeof(ws_unmask_test_lengths[0]))
+
+struct ws_unmask_test_state {
+	struct event_base *base;
+	size_t received;
+	int failed;
+	int sent;
+};
+
+static unsigned char
+ws_unmask_expected_byte(size_t case_idx, size_t byte_idx)
+{
+	return (unsigned char)((byte_idx * 131u + case_idx * 17u + 7u) & 0xFFu);
+}
+
+static void
+send_ws_masked_pattern(struct evbuffer *buf, size_t case_idx, size_t len)
+{
+	uint8_t a = (uint8_t)(WS_BINARY | WS_FIN);
+	uint8_t b = 0x80u;
+	uint16_t ext16 = 0;
+	uint64_t ext64 = 0;
+	uint8_t mask_key[4];
+	unsigned char *tmp = NULL;
+	size_t i;
+
+	mask_key[0] = (uint8_t)(0x37u + case_idx * 13u);
+	mask_key[1] = (uint8_t)(0xFAu - case_idx * 7u);
+	mask_key[2] = (uint8_t)(0x21u + case_idx * 29u);
+	mask_key[3] = (uint8_t)(0x3Du ^ (case_idx * 53u));
+
+	if (len <= 125) {
+		b |= (uint8_t)len;
+	} else if (len <= 65535) {
+		b |= 126u;
+		ext16 = htons((uint16_t)len);
+	} else {
+		b |= 127u;
+		ext64 = htonll((uint64_t)len);
+	}
+
+	evbuffer_add(buf, &a, 1);
+	evbuffer_add(buf, &b, 1);
+	if (len > 125 && len <= 65535)
+		evbuffer_add(buf, &ext16, sizeof(ext16));
+	else if (len > 65535)
+		evbuffer_add(buf, &ext64, sizeof(ext64));
+	evbuffer_add(buf, mask_key, sizeof(mask_key));
+
+	if (len > 0) {
+		tmp = malloc(len);
+		if (tmp == NULL)
+			return;
+		for (i = 0; i < len; i++) {
+			tmp[i] = (unsigned char)(ws_unmask_expected_byte(case_idx, i) ^
+									 mask_key[i % 4u]);
+		}
+		evbuffer_add(buf, tmp, len);
+		free(tmp);
+	}
+}
+
+static void
+ws_unmask_on_msg_cb(struct evws_connection *evws, int type,
+	const unsigned char *data, size_t len, void *arg)
+{
+	struct ws_unmask_test_state *state = arg;
+	size_t idx = state->received;
+	size_t i;
+
+	(void)evws;
+	if (idx >= WS_UNMASK_TEST_COUNT || type != WS_BINARY_FRAME ||
+		len != ws_unmask_test_lengths[idx]) {
+		state->failed = 1;
+		event_base_loopexit(state->base, NULL);
+		return;
+	}
+
+	for (i = 0; i < len; i++) {
+		if (data[i] != ws_unmask_expected_byte(idx, i)) {
+			state->failed = 1;
+			event_base_loopexit(state->base, NULL);
+			return;
+		}
+	}
+
+	state->received++;
+	if (state->received == WS_UNMASK_TEST_COUNT) {
+		event_base_loopexit(state->base, NULL);
+	}
+}
+
+static void
+http_on_ws_unmask_cb(struct evhttp_request *req, void *arg)
+{
+	evws_new_session(req, ws_unmask_on_msg_cb, arg, 0);
+}
+
+static void
+ws_unmask_client_readcb(struct bufferevent *bev, void *arg)
+{
+	struct ws_unmask_test_state *state = arg;
+	struct evbuffer *input = bufferevent_get_input(bev);
+	struct evbuffer *output = bufferevent_get_output(bev);
+	size_t nread = 0;
+	char *line;
+
+	if (state->sent)
+		return;
+
+	while ((line = evbuffer_readln(input, &nread, EVBUFFER_EOL_CRLF))) {
+		if (strlen(line) == 0) {
+			size_t i;
+
+			free(line);
+			for (i = 0; i < WS_UNMASK_TEST_COUNT; i++) {
+				send_ws_masked_pattern(output, i, ws_unmask_test_lengths[i]);
+			}
+			state->sent = 1;
+			return;
+		}
+		free(line);
+	}
+}
+
+static void
+ws_unmask_client_errorcb(struct bufferevent *bev, short what, void *arg)
+{
+	struct ws_unmask_test_state *state = arg;
+
+	(void)bev;
+	if (what & BEV_EVENT_CONNECTED)
+		return;
+	if (state->received != WS_UNMASK_TEST_COUNT)
+		state->failed = 1;
+	event_base_loopexit(state->base, NULL);
+}
+
+void
+http_ws_unmask_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct bufferevent *bev = NULL;
+	struct evhttp *http = NULL;
+	struct evbuffer *out;
+	struct ws_unmask_test_state state;
+	evutil_socket_t fd;
+	ev_uint16_t port = 0;
+
+	memset(&state, 0, sizeof(state));
+	state.base = data->base;
+
+	http = http_setup(&port, data->base, 0);
+	evhttp_set_cb(http, "/ws-unmask", http_on_ws_unmask_cb, &state);
+
+	fd = http_connect("127.0.0.1", port);
+	tt_assert(fd != EVUTIL_INVALID_SOCKET);
+
+	bev = create_bev(data->base, fd, 0, BEV_OPT_CLOSE_ON_FREE);
+	tt_assert(bev);
+	bufferevent_setcb(bev, ws_unmask_client_readcb, http_writecb,
+		ws_unmask_client_errorcb, &state);
+
+	out = bufferevent_get_output(bev);
+	evbuffer_add_printf(out, "GET /ws-unmask HTTP/1.1\r\n"
+							 "Host: somehost\r\n"
+							 "Connection: Upgrade\r\n"
+							 "Upgrade: websocket\r\n"
+							 "Sec-WebSocket-Key: x3JJHMbDL1EzLkh9GBhXDw==\r\n"
+							 "\r\n");
+
+	event_base_dispatch(data->base);
+	tt_int_op(state.failed, ==, 0);
+	tt_uint_op(state.received, ==, WS_UNMASK_TEST_COUNT);
+
+end:
+	if (bev)
+		bufferevent_free(bev);
+	if (http)
+		evhttp_free(http);
+}

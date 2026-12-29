@@ -202,6 +202,67 @@ evws_force_disconnect_(struct evws_connection *evws)
 	evws_close(evws, WS_CR_NONE);
 }
 
+static void
+ws_unmask_payload(unsigned char *c, size_t len, const unsigned char mask[4])
+{
+	unsigned char m[4];
+	uint32_t mask32;
+	uint64_t mask64;
+	size_t i;
+
+	if (len == 0)
+		return;
+
+	memcpy(m, mask, sizeof(m));
+	memcpy(&mask32, m, sizeof(mask32));
+	/*
+	 * Replicating the 4-byte mask into both halves of a uint64_t yields
+	 * [m0, m1, m2, m3, m0, m1, m2, m3] in memory on both little-endian
+	 * and big-endian targets.
+	 */
+	mask64 = ((uint64_t)mask32 << 32) | mask32;
+
+	while (len >= 32) {
+		uint64_t w0, w1, w2, w3;
+
+		memcpy(&w0, c, sizeof(w0));
+		memcpy(&w1, c + 8, sizeof(w1));
+		memcpy(&w2, c + 16, sizeof(w2));
+		memcpy(&w3, c + 24, sizeof(w3));
+		w0 ^= mask64;
+		w1 ^= mask64;
+		w2 ^= mask64;
+		w3 ^= mask64;
+		memcpy(c, &w0, sizeof(w0));
+		memcpy(c + 8, &w1, sizeof(w1));
+		memcpy(c + 16, &w2, sizeof(w2));
+		memcpy(c + 24, &w3, sizeof(w3));
+		c += 32;
+		len -= 32;
+	}
+	while (len >= 8) {
+		uint64_t word;
+
+		memcpy(&word, c, sizeof(word));
+		word ^= mask64;
+		memcpy(c, &word, sizeof(word));
+		c += 8;
+		len -= 8;
+	}
+	if (len >= 4) {
+		uint32_t word32;
+
+		memcpy(&word32, c, sizeof(word32));
+		word32 ^= mask32;
+		memcpy(c, &word32, sizeof(word32));
+		c += 4;
+		len -= 4;
+	}
+	for (i = 0; i < len; i++) {
+		c[i] ^= m[i];
+	}
+}
+
 static int
 ws_message_limit_exceeded_(struct evws_connection *evws, size_t msg_len)
 {
@@ -286,17 +347,13 @@ get_ws_frame(unsigned char *in_buffer, size_t buf_len,
 	 * but we support it for nonconformant clients
 	 */
 	if (masked) {
-		unsigned char *c, *mask;
-		size_t i;
+		const unsigned char *mask =
+			in_buffer + pos; /* first 4 bytes are mask */
 
-		mask = in_buffer + pos; /* first 4 bytes are mask bytes */
 		pos += 4;
 
 		/* unmask data */
-		c = in_buffer + pos;
-		for (i = 0; i < payload_len; i++) {
-			c[i] = c[i] ^ mask[i % 4u];
-		}
+		ws_unmask_payload(in_buffer + pos, payload_len, mask);
 	}
 
 	*payload_ptr = in_buffer + pos;
