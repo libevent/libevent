@@ -118,13 +118,19 @@ bufferevent_unsuspend_write_(struct bufferevent *bufev, bufferevent_suspend_flag
  * - when the data had been added to it
  * - when the data had been drained from it (user specified read callback)
  */
-static void bufferevent_inbuf_wm_check(struct bufferevent *bev)
+static void bufferevent_inbuf_wm_check(struct bufferevent *bev, size_t old_len)
 {
+	size_t new_len;
+
 	if (!bev->wm_read.high)
 		return;
 	if (!(bev->enabled & EV_READ))
 		return;
-	if (evbuffer_get_length(bev->input) < bev->wm_read.high)
+	new_len = evbuffer_get_length(bev->input);
+	if (new_len < bev->wm_read.high)
+		return;
+	/* Do not reschedule if the callback made no progress. */
+	if (new_len >= old_len)
 		return;
 
 	bufferevent_trigger(bev, EV_READ, BEV_OPT_DEFER_CALLBACKS);
@@ -163,9 +169,10 @@ bufferevent_run_deferred_callbacks_locked(struct event_callback *cb, void *arg)
 		bufev->errorcb(bufev, BEV_EVENT_CONNECTED, bufev->cbarg);
 	}
 	if (bufev_private->readcb_pending && bufev->readcb) {
+		size_t old_len = evbuffer_get_length(bufev->input);
 		bufev_private->readcb_pending = 0;
 		bufev->readcb(bufev, bufev->cbarg);
-		bufferevent_inbuf_wm_check(bufev);
+		bufferevent_inbuf_wm_check(bufev, old_len);
 	}
 	if (bufev_private->writecb_pending && bufev->writecb) {
 		bufev_private->writecb_pending = 0;
@@ -204,9 +211,10 @@ bufferevent_run_deferred_callbacks_unlocked(struct event_callback *cb, void *arg
 	if (bufev_private->readcb_pending && bufev->readcb) {
 		bufferevent_data_cb readcb = bufev->readcb;
 		void *cbarg = bufev->cbarg;
+		size_t old_len = evbuffer_get_length(bufev->input);
 		bufev_private->readcb_pending = 0;
 		UNLOCKED(readcb(bufev, cbarg));
-		bufferevent_inbuf_wm_check(bufev);
+		bufferevent_inbuf_wm_check(bufev, old_len);
 	}
 	if (bufev_private->writecb_pending && bufev->writecb) {
 		bufferevent_data_cb writecb = bufev->writecb;
@@ -248,8 +256,9 @@ bufferevent_run_readcb_(struct bufferevent *bufev, int options)
 		p->readcb_pending = 1;
 		SCHEDULE_DEFERRED(p);
 	} else {
+		size_t old_len = evbuffer_get_length(bufev->input);
 		bufev->readcb(bufev, bufev->cbarg);
-		bufferevent_inbuf_wm_check(bufev);
+		bufferevent_inbuf_wm_check(bufev, old_len);
 	}
 }
 
