@@ -3155,27 +3155,12 @@ evdns_base_clear_nameservers_and_suspend(struct evdns_base *base)
 		EVDNS_UNLOCK(base);
 		return 0;
 	}
-	while (1) {
-		struct nameserver *next = server->next;
-		disconnect_and_free_connection(server);
-
-		(void) event_del(&server->event);
-		if (evtimer_initialized(&server->timeout_event))
-			(void) evtimer_del(&server->timeout_event);
-		if (server->probe_request) {
-			evdns_cancel_request(server->base, server->probe_request);
-			server->probe_request = NULL;
-		}
-		if (server->socket >= 0)
-			evutil_closesocket(server->socket);
-		mm_free(server);
-		if (next == started_at)
-			break;
-		server = next;
-	}
 	base->server_head = NULL;
 	base->global_good_nameservers = 0;
 
+	/* Detach all inflight requests from the nameservers before freeing
+	 * them, so canceling a probe request below cannot touch a freed
+	 * nameserver through request_finished() or nameserver_pick(). */
 	for (i = 0; i < base->n_req_heads; ++i) {
 		struct request *req, *req_started_at;
 		req = req_started_at = base->req_heads[i];
@@ -3204,6 +3189,25 @@ evdns_base_clear_nameservers_and_suspend(struct evdns_base *base)
 	}
 
 	base->global_requests_inflight = 0;
+
+	while (1) {
+		struct nameserver *next = server->next;
+		disconnect_and_free_connection(server);
+
+		(void) event_del(&server->event);
+		if (evtimer_initialized(&server->timeout_event))
+			(void) evtimer_del(&server->timeout_event);
+		if (server->probe_request) {
+			evdns_cancel_request(server->base, server->probe_request);
+			server->probe_request = NULL;
+		}
+		if (server->socket >= 0)
+			evutil_closesocket(server->socket);
+		mm_free(server);
+		if (next == started_at)
+			break;
+		server = next;
+	}
 
 	EVDNS_UNLOCK(base);
 	return 0;
