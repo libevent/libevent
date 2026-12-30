@@ -510,6 +510,36 @@ end:
 		bufferevent_free(bev2);
 }
 
+static int wm_no_progress_called;
+
+static void
+wm_no_progress_readcb(struct bufferevent *bev, void *arg)
+{
+	++wm_no_progress_called;
+}
+
+static void
+test_bufferevent_watermark_no_progress(void)
+{
+	struct bufferevent *bev = NULL;
+	const char c = 'x';
+
+	wm_no_progress_called = 0;
+	bev = bufferevent_socket_new(global_base, pair[1], BEV_OPT_DEFER_CALLBACKS);
+	tt_assert(bev);
+	bufferevent_setcb(bev, wm_no_progress_readcb, NULL, NULL, NULL);
+	bufferevent_setwatermark(bev, EV_READ, 0, 1);
+	bufferevent_enable(bev, EV_READ);
+	tt_int_op(write(pair[0], &c, 1), ==, 1);
+	event_base_loop(global_base, EVLOOP_NONBLOCK);
+	tt_int_op(wm_no_progress_called, ==, 1);
+	tt_int_op(evbuffer_get_length(bufferevent_get_input(bev)), ==, 1);
+	test_ok = 1;
+end:
+	if (bev)
+		bufferevent_free(bev);
+}
+
 static void
 test_bufferevent_watermarks(void)
 {
@@ -1461,6 +1491,7 @@ struct testcase_t bufferevent_testcases[] = {
 	  &basic_setup, NULL },
 #endif
 	LEGACY(bufferevent_watermarks, TT_ISOLATED),
+	LEGACY(bufferevent_watermark_no_progress, TT_ISOLATED),
 	LEGACY(bufferevent_pair_watermarks, TT_ISOLATED),
 	LEGACY(bufferevent_filters, TT_ISOLATED),
 	LEGACY(bufferevent_pair_filters, TT_ISOLATED),
