@@ -178,7 +178,7 @@ evbuffer_launch_write_(struct evbuffer *buf, ev_ssize_t at_most,
 	struct evbuffer_chain *chain;
 	DWORD bytesSent;
 
-	if (!buf) {
+	if (!buf_o) {
 		/* No buffer, or it isn't overlapped */
 		return -1;
 	}
