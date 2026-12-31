@@ -268,6 +268,9 @@ test_iocp_evbuffer(void *ptr)
 
 	buf = evbuffer_new();
 	tt_assert(buf != NULL);
+	tt_int_op(evbuffer_launch_read_(buf, 64, &rol), ==, -1);
+	tt_int_op(evbuffer_launch_write_(buf, 64, &wol), ==, -1);
+	tt_int_op(evbuffer_launch_write_(NULL, 64, &wol), ==, -1);
 	evbuffer_add(rbuf, junk, sizeof(junk));
 	tt_assert(!evbuffer_launch_read_(rbuf, 2048, &rol));
 	evbuffer_add_buffer(buf, rbuf);
