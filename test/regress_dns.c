@@ -3390,6 +3390,98 @@ end:
 		evutil_closesocket(udp_sock);
 }
 
+struct tcp_delayed_response_ctx {
+	struct event_base *base;
+	struct evdns_server_request *req;
+	int responded;
+};
+
+static void
+tcp_delayed_response_timer(evutil_socket_t fd, short what, void *arg)
+{
+	struct tcp_delayed_response_ctx *ctx = arg;
+	ev_uint32_t addr = htonl(0x7f000001);
+	tt_assert(ctx->req);
+	evdns_server_request_add_a_reply(ctx->req, "example.com", 1, &addr, 100);
+	evdns_server_request_respond(ctx->req, 0);
+	ctx->req = NULL;
+	ctx->responded = 1;
+end:
+	event_base_loopexit(ctx->base, NULL);
+}
+
+static void
+tcp_delayed_response_cb(struct evdns_server_request *req, void *arg)
+{
+	struct tcp_delayed_response_ctx *ctx = arg;
+	struct timeval tv = { 0, 50000 };
+
+	/* Hold the request and answer it asynchronously, as a real server
+	 * that forwards queries would. */
+	ctx->req = req;
+	event_base_once(ctx->base, -1, EV_TIMEOUT,
+	    tcp_delayed_response_timer, ctx, &tv);
+}
+
+static void
+dns_tcp_respond_after_disconnect_test(void *arg)
+{
+	struct basic_test_data *data = arg;
+	struct event_base *base = data->base;
+	struct evdns_server_port *port = NULL;
+	struct tcp_delayed_response_ctx ctx;
+	evutil_socket_t server_sock = -1, client = -1;
+	ev_uint16_t portnum = 0;
+	struct sockaddr_in sin;
+	static const unsigned char qname[] = "\x07" "example" "\x03" "com";
+	unsigned char msg[2 + 12 + sizeof(qname) + 4];
+	size_t off = 0;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.base = base;
+
+	port = regress_get_tcp_dnsserver(base, &portnum, &server_sock,
+	    tcp_delayed_response_cb, &ctx);
+	tt_assert(port);
+
+	client = socket(AF_INET, SOCK_STREAM, 0);
+	tt_assert(client >= 0);
+	memset(&sin, 0, sizeof(sin));
+	sin.sin_family = AF_INET;
+	sin.sin_port = htons(portnum);
+	sin.sin_addr.s_addr = htonl(0x7f000001);
+	tt_assert(connect(client, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+
+	/* DNS query for example.com, prefixed with its 2-byte TCP length. */
+	msg[off++] = 0; msg[off++] = sizeof(msg) - 2;
+	msg[off++] = 0x12; msg[off++] = 0x34; /* txid */
+	msg[off++] = 0x01; msg[off++] = 0x00; /* RD */
+	msg[off++] = 0x00; msg[off++] = 0x01; /* qdcount */
+	msg[off++] = 0; msg[off++] = 0; msg[off++] = 0;
+	msg[off++] = 0; msg[off++] = 0; msg[off++] = 0;
+	memcpy(msg + off, qname, sizeof(qname)); off += sizeof(qname);
+	msg[off++] = 0x00; msg[off++] = 0x01; /* A */
+	msg[off++] = 0x00; msg[off++] = 0x01; /* IN */
+	tt_int_op(off, ==, sizeof(msg));
+	tt_int_op(send(client, (const char *)msg, (int)sizeof(msg), 0),
+	    ==, (int)sizeof(msg));
+
+	/* Disconnect before the server has answered the query. */
+	evutil_closesocket(client);
+	client = -1;
+
+	event_base_dispatch(base);
+	tt_assert(ctx.responded);
+
+end:
+	if (client >= 0)
+		evutil_closesocket(client);
+	if (port)
+		evdns_close_server_port(port);
+	if (server_sock >= 0)
+		evutil_closesocket(server_sock);
+}
+
 #define DNS_LEGACY(name, flags)					       \
 	{ #name, run_legacy_test_fn, flags|TT_LEGACY, &legacy_setup,   \
 		    dns_##name }
@@ -3487,6 +3579,8 @@ struct testcase_t dns_testcases[] = {
 	  TT_FORK | TT_NEED_BASE | TT_RETRIABLE | TT_NO_LOGS, &basic_setup, NULL },
 	{ "tcp_servfail", test_tcp_servfail,
 	  TT_FORK | TT_NEED_BASE | TT_RETRIABLE | TT_NO_LOGS, &basic_setup, NULL },
+	{ "tcp_respond_after_disconnect", dns_tcp_respond_after_disconnect_test,
+	  TT_FORK | TT_NEED_BASE | TT_NO_LOGS, &basic_setup, NULL },
 
 	{ "set_SO_RCVBUF_SO_SNDBUF", test_set_so_rcvbuf_so_sndbuf,
 	  TT_FORK|TT_NEED_BASE, &basic_setup, NULL },
