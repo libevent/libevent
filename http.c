@@ -194,7 +194,8 @@ extern int debug;
 static evutil_socket_t create_bind_socket_nonblock(struct evutil_addrinfo *, int reuse);
 static evutil_socket_t bind_socket(const char *, ev_uint16_t, int reuse);
 static void name_from_addr(struct sockaddr *, ev_socklen_t, char **, char **);
-static struct evhttp_uri *evhttp_uri_parse_authority(char *source_uri, unsigned flags);
+static struct evhttp_uri *evhttp_uri_parse_authority(
+	const char *source_uri, unsigned flags);
 static enum message_read_status evhttp_parse_headers_impl_(
 	struct evhttp_request *req,
 	struct evbuffer *buffer,
@@ -5530,9 +5531,10 @@ err:
 }
 
 static struct evhttp_uri *
-evhttp_uri_parse_authority(char *source_uri, unsigned flags)
+evhttp_uri_parse_authority(const char *source_uri, unsigned flags)
 {
 	struct evhttp_uri *uri = mm_calloc(1, sizeof(struct evhttp_uri));
+	char *readbuf = NULL;
 	char *end;
 
 	if (uri == NULL) {
@@ -5542,8 +5544,23 @@ evhttp_uri_parse_authority(char *source_uri, unsigned flags)
 	uri->port = -1;
 	uri->flags = flags;
 
-	end = end_of_authority(source_uri);
-	if (parse_authority(uri, source_uri, end, &uri->flags) < 0)
+	/* parse_authority() writes into the string it is handed, so give it a
+	 * copy and leave the request URI alone. */
+	readbuf = mm_strdup(source_uri);
+	if (readbuf == NULL) {
+		event_warn("%s: strdup", __func__);
+		goto err;
+	}
+
+	end = end_of_authority(readbuf);
+	/* The authority-form is a host and an optional port, so a '/', '?' or
+	 * '#' does not begin a path here, and there is no userinfo: either one
+	 * means the target is not an authority-form. */
+	if (*end != '\0')
+		goto err;
+	if (parse_authority(uri, readbuf, end, &uri->flags) < 0)
+		goto err;
+	if (uri->userinfo != NULL)
 		goto err;
 
 	uri->path = mm_strdup("");
@@ -5552,10 +5569,13 @@ evhttp_uri_parse_authority(char *source_uri, unsigned flags)
 		goto err;
 	}
 
+	mm_free(readbuf);
 	return uri;
 err:
 	if (uri)
 		evhttp_uri_free(uri);
+	if (readbuf)
+		mm_free(readbuf);
 	return NULL;
 }
 
