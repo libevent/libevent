@@ -257,11 +257,14 @@ struct tcp_connection {
 };
 
 struct evdns_server_port;
+struct server_request;
 
 struct client_tcp_connection {
 	LIST_ENTRY(client_tcp_connection) next;
 	struct tcp_connection connection;
 	struct evdns_server_port *port;
+	/* Requests received over this connection that have not been answered. */
+	struct server_request *requests;
 };
 
 struct nameserver {
@@ -339,7 +342,9 @@ struct server_request {
 
 	u16 trans_id; /* Transaction id. */
 	struct evdns_server_port *port; /* Which port received this request on? */
-	struct client_tcp_connection *client; /* Equal to NULL in case of UDP connection. */
+	struct client_tcp_connection *client; /* Equal to NULL in case of UDP connection, or if the TCP client disconnected. */
+	struct server_request *next_client; /* Next request on client's list of unanswered requests. */
+	struct server_request **prev_client_next; /* Back-pointer for removing from client's list. */
 	struct sockaddr_storage addr; /* Where to send the response in case of UDP. Equal to NULL in case of TCP connection.*/
 	ev_socklen_t addrlen; /* length of addr */
 	u16 max_udp_reply_size; /* Maximum size of udp reply that client can handle. */
@@ -607,8 +612,22 @@ error:
 static int
 evdns_remove_tcp_client(struct evdns_server_port *port, struct client_tcp_connection *client)
 {
+	struct server_request *req;
+
 	if (!port || !client)
 		goto error;
+
+	/* Requests already handed to the application may outlive the
+	 * connection. Clear their client pointer so that a later
+	 * evdns_server_request_respond() does not dereference freed memory. */
+	for (req = client->requests; req; ) {
+		struct server_request *next = req->next_client;
+		req->client = NULL;
+		req->next_client = NULL;
+		req->prev_client_next = NULL;
+		req = next;
+	}
+	client->requests = NULL;
 
 	evdns_tcp_disconnect(&client->connection);
 	LIST_REMOVE(client, next);
@@ -1511,7 +1530,6 @@ request_parse(u8 *packet, int length, struct evdns_server_port *port,
 	}
 
 	server_req->port = port;
-	server_req->client = client;
 	server_req->base.flags = flags;
 	server_req->base.nquestions = 0;
 	server_req->base.questions = mm_calloc(sizeof(struct evdns_server_question *), questions);
@@ -1577,6 +1595,15 @@ request_parse(u8 *packet, int length, struct evdns_server_port *port,
 			);
 			break;
 		}
+	}
+
+	if (client) {
+		server_req->client = client;
+		server_req->next_client = client->requests;
+		server_req->prev_client_next = &client->requests;
+		if (client->requests)
+			client->requests->prev_client_next = &server_req->next_client;
+		client->requests = server_req;
 	}
 
 	port->refcnt++;
@@ -1747,6 +1774,10 @@ server_send_response(struct evdns_server_port *port, struct server_request *req)
 		if (bufferevent_write(bev, (void*)req->response, req->response_len))
 			goto beferevent_error;
 		return (int)req->response_len;
+	} else if (port->listener) {
+		/* This request arrived over TCP, but its client disconnected
+		 * before we could send a response. */
+		return -1;
 	} else {
 		int r = sendto(port->socket, req->response, (int)req->response_len, 0,
 					(struct sockaddr*) &req->addr, (ev_socklen_t)req->addrlen);
@@ -2632,6 +2663,15 @@ server_request_free(struct server_request *req)
 	if (req->port) {
 		EVDNS_LOCK(req->port);
 		lock=1;
+		if (req->client) {
+			/* Remove from the client's list of unanswered requests. */
+			*req->prev_client_next = req->next_client;
+			if (req->next_client)
+				req->next_client->prev_client_next = req->prev_client_next;
+			req->client = NULL;
+			req->next_client = NULL;
+			req->prev_client_next = NULL;
+		}
 		if (req->port->pending_replies == req) {
 			if (req->next_pending && req->next_pending != req)
 				req->port->pending_replies = req->next_pending;
