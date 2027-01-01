@@ -112,6 +112,15 @@ struct evconnlistener_iocp {
 #define LOCK(listener) EVLOCK_LOCK((listener)->lock, 0)
 #define UNLOCK(listener) EVLOCK_UNLOCK((listener)->lock, 0)
 
+/* Maximum number of connections to accept in a single
+ * listener_read_cb() invocation. Without a cap, a connection flood
+ * keeps this callback accepting (and invoking the user callback)
+ * until the backlog drains, starving timers and other events on the
+ * base. The listener event is persistent and level-triggered, so
+ * any remaining pending connections will trigger it again on the
+ * next loop iteration. */
+#define MAX_ACCEPTS_PER_CALLBACK 128
+
 struct evconnlistener *
 evconnlistener_new_async(struct event_base *base,
     evconnlistener_cb cb, void *ptr, unsigned flags, int backlog,
@@ -436,6 +445,7 @@ static void
 listener_read_cb(evutil_socket_t fd, short what, void *p)
 {
 	struct evconnlistener *lev = p;
+	int n_accepted = 0;
 	int err;
 	evconnlistener_cb cb;
 	evconnlistener_errorcb errorcb;
@@ -451,6 +461,10 @@ listener_read_cb(evutil_socket_t fd, short what, void *p)
 			/* This can happen with some older linux kernels in
 			 * response to nmap. */
 			evutil_closesocket(new_fd);
+			if (++n_accepted >= MAX_ACCEPTS_PER_CALLBACK) {
+				UNLOCK(lev);
+				return;
+			}
 			continue;
 		}
 
@@ -470,6 +484,10 @@ listener_read_cb(evutil_socket_t fd, short what, void *p)
 			return;
 		}
 		--lev->refcnt;
+		if (++n_accepted >= MAX_ACCEPTS_PER_CALLBACK) {
+			UNLOCK(lev);
+			return;
+		}
 		if (!lev->enabled) {
 			/* the callback could have disabled the listener */
 			UNLOCK(lev);
